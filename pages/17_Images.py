@@ -6,6 +6,8 @@ from typing import Literal
 import pandas as pd
 import streamlit as st
 from numpy import nan
+from sp_api.auth.exceptions import AuthorizationError
+from sp_api.base.exceptions import SellingApiException, SellingApiNotFoundException
 
 from login import require_login
 from modules import gcloud_modules as gc
@@ -174,24 +176,45 @@ with st.expander("Images on Amazon", expanded=False, icon=":material/image:"):
                 sku_details = None
                 sku = None
                 asin = None
-                sku_str = ", ".join(x[0] for x in sku_asin_pairs)
+                lookup_failures = []
                 for sku, asin in sku_asin_pairs:
                     try:
-                        sku_details = extract_sku_images(
-                            get_listing_details(sku, include=["attributes"])
+                        listing = get_listing_details(
+                            sku, include=["attributes"], raise_on_error=True
                         )
-                        if sku_details:
-                            break
-                    except Exception as e:
-                        st.toast(
-                            body=f"Error checking {sku}, hold on: {e}",
-                            icon="⏱️",
-                            duration="short",
+                        sku_details = extract_sku_images(listing)
+                    except SellingApiNotFoundException:
+                        lookup_failures.append(f"`{sku}` was not found in Amazon US.")
+                        continue
+                    except AuthorizationError as error:
+                        st.error(
+                            "Amazon rejected the app's SP-API sign-in "
+                            f"(HTTP {error.status_code}). Contact the app maintainer."
                         )
-                        pass
-                if not sku_details:
-                    st.error(f"Could not get details for any of {sku_str}")
+                        break
+                    except SellingApiException as error:
+                        lookup_failures.append(
+                            f"`{sku}` lookup failed (HTTP {error.code})."
+                        )
+                        continue
+                    except Exception as error:
+                        lookup_failures.append(
+                            f"`{sku}` lookup failed ({type(error).__name__})."
+                        )
+                        continue
+
+                    if sku_details:
+                        break
+                    lookup_failures.append(f"`{sku}` has no usable image links.")
                 else:
+                    if lookup_failures:
+                        st.error(
+                            "Could not load Amazon images. " + " ".join(lookup_failures)
+                        )
+                    else:
+                        st.warning("No SKUs match this product, color and size.")
+
+                if sku_details:
                     for position, link in sku_details.items():
 
                         if position in amz_positions:

@@ -81,12 +81,21 @@ def get_access_token():
 
 
 def extract_sku_images(listing_details):
-    images = listing_details.payload["attributes"]
-    image_lists = [x for x in images if "product_image_locator" in x]
-    image_links = {x: images[x][0]["media_location"] for x in image_lists}
-    reverse_mapping = {v: k for k, v in positions_mapping.items()}
-    image_links = {reverse_mapping.get(k, k): v for k, v in image_links.items()}
-
+    attributes = listing_details.payload.get("attributes")
+    if not isinstance(attributes, dict):
+        return {}
+    image_links = {}
+    for position, locator in positions_mapping.items():
+        entries = attributes.get(locator)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            link = entry.get("media_location")
+            if isinstance(link, str) and link.startswith(("https://", "http://")):
+                image_links[position] = link
+                break
     return image_links
 
 
@@ -104,13 +113,20 @@ def get_listing_details(
             "productTypes",
         ]
     ],
+    *,
+    raise_on_error: bool = False,
 ):
     listings_client = ListingsItems(credentials=get_amazon_credentials())
     try:
         response = listings_client.get_listings_item(
-            sellerId=SELLER_ID, sku=sku, includedData=include
+            sellerId=SELLER_ID,
+            sku=sku,
+            marketplaceIds=MARKETPLACE_IDS,
+            includedData=include,
         )
     except Exception:
+        if raise_on_error:
+            raise
         return
     return response
 
