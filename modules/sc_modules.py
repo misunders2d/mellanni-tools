@@ -7,6 +7,8 @@ import streamlit as st
 from dotenv import load_dotenv
 from google.oauth2 import service_account
 from sp_api.api import ListingsItems
+from sp_api.auth.exceptions import AuthorizationError
+from sp_api.base.exceptions import SellingApiException
 
 load_dotenv()
 
@@ -144,14 +146,29 @@ class ImageAttributes(TypedDict, total=False):
     swatch_product_image_locator: str
 
 
+def _image_api_error(error: Exception) -> str:
+    if isinstance(error, AuthorizationError):
+        return f"Amazon rejected the app's SP-API sign-in (HTTP {error.status_code})."
+    if isinstance(error, SellingApiException):
+        details = [f"HTTP {error.code}"]
+        if code := getattr(error, "amzn_code", None):
+            details.append(code)
+        if request_id := (error.headers or {}).get("x-amzn-RequestId"):
+            details.append(f"Amazon request ID {request_id}")
+        return ", ".join(details)
+    return type(error).__name__
+
+
 def update_sc_image(
     sku: str,
     product_type: str,
     op: Literal["replace", "delete"] = "replace",
-    images: ImageAttributes = {},
+    images: ImageAttributes | None = None,
 ) -> str:
+    if not images:
+        return f"ERROR: No images to {op} for {sku}."
     time.sleep(0.2)  # To avoid hitting API rate limits
-    listings_client = ListingsItems(credentials=get_amazon_credentials())
+    target = f"{op.upper()} {sku} ({', '.join(images)})"
     patch_body = {
         "productType": product_type,
         "patches": [
@@ -165,13 +182,38 @@ def update_sc_image(
     }
 
     try:
+        listings_client = ListingsItems(credentials=get_amazon_credentials())
         response = listings_client.patch_listings_item(
             sellerId=SELLER_ID, sku=sku, marketplaceIds=MARKETPLACE_IDS, body=patch_body
         )
-        image_names = "\n".join(images)
-        return f"{op.upper()} SUCCESS for {sku} with status {response.payload['status']}:\n {image_names}\n\n"
-    except Exception as e:
-        return f"ERROR: failed to {op} image for {sku}:\n{e}"
+    except Exception as error:
+        return f"ERROR: {target}. Submission unconfirmed. {_image_api_error(error)}"
+
+    payload = response.payload or {}
+    status = payload.get("status")
+    if status == "ACCEPTED":
+        outcome = "ACCEPTED for processing. Verify the image on Amazon after processing."
+    elif status == "INVALID":
+        outcome = "ERROR: Amazon rejected the submission (INVALID)."
+    else:
+        outcome = (
+            f"ERROR: Amazon did not confirm acceptance (status: {status or 'missing'})."
+        )
+
+    details = [f"{target}. {outcome}"]
+    if submission_id := payload.get("submissionId"):
+        details.append(f"Submission ID {submission_id}")
+    if request_id := (response.headers or {}).get("x-amzn-RequestId"):
+        details.append(f"Amazon request ID {request_id}")
+    for issue in payload.get("issues") or []:
+        details.append(
+            " ".join(
+                str(issue[field])
+                for field in ("severity", "code", "message")
+                if issue.get(field)
+            )
+        )
+    return "\n\n".join(details)
 
 
 def push_images_to_amazon(
@@ -183,16 +225,39 @@ def push_images_to_amazon(
         for position, link in images_to_push.items()
         if position in positions_mapping
     }
+    if not skus:
+        return ["ERROR: No SKUs match the selected product, color and size."]
+    if not image_paths:
+        return ["ERROR: No recognized Amazon image slots to submit."]
+
     new_links = ImageAttributes(**image_paths)
-    response = get_listing_details(skus[0], include=["summaries"])
-    if response and response.payload["summaries"]:
-        product_type = response.payload["summaries"][0]["productType"]
-    elif response and not response.payload["summaries"]:
-        product_type = "BED_LINEN_SET"
-    else:
-        return [f"ERROR: Could not retrieve product type for SKU {skus[0]}"]
     results = []
     for sku in skus:
+        try:
+            response = get_listing_details(
+                sku, include=["summaries"], raise_on_error=True
+            )
+        except Exception as error:
+            results.append(f"ERROR: {sku} lookup failed. {_image_api_error(error)}")
+            if isinstance(error, AuthorizationError):
+                break
+            continue
+
+        payload = response.payload if response else {}
+        summaries = payload.get("summaries") or []
+        product_type = next(
+            (
+                summary["productType"]
+                for summary in summaries
+                if summary.get("marketplaceId") == MARKETPLACE_IDS[0]
+                and summary.get("productType")
+            ),
+            None,
+        )
+        if not product_type:
+            results.append(f"ERROR: No Amazon US product type found for {sku}.")
+            continue
+
         results.append(
             update_sc_image(
                 sku=sku, product_type=product_type, op=action, images=new_links

@@ -707,7 +707,7 @@ def start_push_images_to_amazon(
             images_to_push = {position: image}
 
         results = push_images_to_amazon(skus, images_to_push, action=action)
-        button_area.warning("\n".join(results), icon=":material/arrow_upward:")
+        button_area.warning("\n\n".join(results), icon=":material/arrow_upward:")
 
 
 (
@@ -892,7 +892,7 @@ try:
             push_button.button(
                 "Push to Amazon",
                 icon=":material/arrow_upward:",
-                help="Push main image to Amazon seller central.",
+                help="Submit all stored image slots to Amazon for every matching SKU.",
                 disabled=not visibility,
                 on_click=start_push_images_to_amazon,
                 args=("replace",),
