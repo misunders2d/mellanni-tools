@@ -1,7 +1,6 @@
 import json
 import re
 import time
-from io import BytesIO
 
 import pandas as pd
 import pyotp
@@ -13,43 +12,27 @@ from modules import gcloud_modules as gc
 from modules.crypto import decrypt
 from modules.supabase_client import get_supabase_client
 
-key = st.secrets["OPENAI_SUMMARIZER_KEY"]
-# openai.api_key = key
-GPT_MODEL = ["gpt-4", "gpb-4o", "gpt-4o-mini", "gpt-3.5-turbo", "gpt-3.5-turbo-0125"]
-model = GPT_MODEL[2]
-MAX_TOKENS = 500
-
-
 st.set_page_config(
     page_title="Mellanni Tools",
     page_icon="media/logo.ico",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
-name_area = st.empty()
 col1, col2 = st.columns([10, 3])
 
 
 require_login()
 
 user_email = st.user.email
-# user_email = "ethan@mellanni.com"
 st.write(user_email)
 
 with col2:
 
     @st.cache_data(show_spinner=False, ttl=3600)
     def pull_dictionary():
-        client = gc.gcloud_connect()
         sql = """SELECT * FROM `auxillary_development.dictionary`"""
-        query_job = client.query(sql)  # Make an API request.
-        dictionary = query_job.result().to_dataframe()
-        client.close()
-        output = BytesIO()
-        with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
-            dictionary.to_excel(writer, sheet_name="Dictionary", index=False)
-            ff.format_header(dictionary, writer, "Dictionary")
-        return output.getvalue()
+        dictionary = gc.query_df(sql)
+        return ff.prepare_for_export([dictionary], ["Dictionary"])
 
     if col2.checkbox("Dictionary"):
         dictionary = pull_dictionary()
@@ -129,11 +112,8 @@ with col1:
             return links_result
 
         def check_prices():
-            client = gc.gcloud_connect()
             sql = """SELECT asin, item_name, price FROM `auxillary_development.inventory_report`"""
-            query_job = client.query(sql)  # Make an API request.
-            inventory = query_job.result().to_dataframe()
-            client.close()
+            inventory = gc.query_df(sql)
             inventory_asin = inventory[inventory["asin"].isin(asin_list)]
             inventory_asin[inventory_asin.columns] = inventory_asin[
                 inventory_asin.columns
@@ -142,11 +122,8 @@ with col1:
             return inventory_asin
 
         def edit_links():
-            client = gc.gcloud_connect()
             sql = """SELECT ASIN,SKU FROM `auxillary_development.dictionary`"""
-            query_job = client.query(sql)  # Make an API request.
-            dictionary = query_job.result().to_dataframe()
-            client.close()
+            dictionary = gc.query_df(sql)
             for a in asin_list:
                 dict_asin = dictionary[dictionary["ASIN"] == a]
                 sku = dict_asin["SKU"].tolist()  # [0]
@@ -222,37 +199,6 @@ with col1:
         if st.button("Generate") and full_list:
             st.text_area("Generated links", full_list)
 
-    with st.expander("Pricelist checker"):
-        import numpy as np
-        import pandas as pd
-
-        def linspace(df, steps):
-            result = np.linspace(df["Standard Price"], df["MSRP"], steps)
-            return result
-
-        def add_steps(file_path, steps):
-            file = pd.read_excel(
-                file_path,
-                usecols=[
-                    "Collection",
-                    "SKU",
-                    "ASIN",
-                    "Size",
-                    "Color",
-                    "Standard Price",
-                    "MSRP",
-                ],
-            )
-            file["steps"] = file.apply(linspace, steps=steps + 1, axis=1)
-
-            for i in range(0, steps + 1):
-                file[f"step {i}"] = file["steps"].apply(lambda x: round(x[i], 2))
-            for i in range(0, steps):
-                file[f"% {i + 1}"] = file[f"step {i + 1}"] / file[f"step {i}"] - 1
-            del file["steps"]
-            del file["step 0"]
-            return file
-
     with st.expander("Backend checker", icon=":material/code:"):
 
         def process_backend(files):
@@ -267,7 +213,7 @@ with col1:
                     if "keyword" in x.lower()
                 ]
                 if not kw_fields:
-                    break
+                    continue
                 asin = result["detailPageListingResponse"]["asin"]["value"]
                 try:
                     brand = result["detailPageListingResponse"]["brand#1.value"][
@@ -328,7 +274,7 @@ with col1:
 
         markets = ["USA", "CA", "UK", "DE", "FR", "IT", "SP"]
         market = st.radio("Select marketplace", markets, horizontal=True)
-        extensions = ["com", "ca", "co.uk", "de", "fr", "it", "sp"]
+        extensions = ["com", "ca", "co.uk", "de", "fr", "it", "es"]
         choice = dict(zip(markets, extensions))
         data_area = st.empty()
         asin_col, links_col = data_area.columns([1, 3])
@@ -339,6 +285,8 @@ with col1:
         if but1.button("Get links"):
             st.session_state["asins"] = True
             links_col.text_area("Links:", "\n".join(link + asin for asin in asins))
+        if but3.button("Reset") and "asins" in st.session_state:
+            del st.session_state["asins"]
         if "asins" in st.session_state:
             files = st.file_uploader(
                 "Upload files", type=".json", accept_multiple_files=True
@@ -346,20 +294,14 @@ with col1:
             if files:
                 final = process_backend(files)
                 st.write(final)
-                output = BytesIO()
-                with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
-                    final.to_excel(writer, sheet_name="KW", index=False)
-                    ff.format_header(final, writer, "KW")
                 st.download_button(
-                    "Download results", output.getvalue(), file_name="backend.xlsx"
+                    "Download results",
+                    ff.prepare_for_export([final], ["KW"]),
+                    file_name="backend.xlsx",
                 )
-        if but3.button("Reset") and "asins" in st.session_state:
-            del st.session_state["asins"]
 
     with st.expander("Company Drive search", icon=":material/manage_search:"):
         from urllib.parse import parse_qs, quote, urlparse
-
-        from streamlit.components.v1 import iframe
 
         from login import mcp_sign_in, mcp_token
         from modules import drive_search as ds
@@ -387,11 +329,17 @@ with col1:
                     st.session_state["drive_search_result"] = ds.search(
                         ds_token, ds_query, int(ds_limit), ds_kinds
                     )
+                st.session_state.pop("drive_search_error", None)
             except ds.SearchError as e:
                 st.session_state.pop("drive_search_result", None)
-                st.warning(str(e))
-                if st.button("Reconnect", key="drive_search_reconnect"):
-                    mcp_sign_in(force=True)
+                st.session_state["drive_search_error"] = str(e)
+
+        # kept in session state: a button drawn only on the submit run would never fire
+        if ds_token and (ds_error := st.session_state.get("drive_search_error")):
+            st.warning(ds_error)
+            if st.button("Reconnect", key="drive_search_reconnect"):
+                st.session_state.pop("drive_search_error")
+                mcp_sign_in(force=True)
 
         ds_result = st.session_state.get("drive_search_result")
         if ds_result:
@@ -411,7 +359,7 @@ with col1:
                     img_col.image(  # loaded by the browser with the user's own Google session
                         f"https://drive.google.com/thumbnail?id={file_id}&sz=w400"
                         f"&authuser={quote(st.user.email or '')}",
-                        use_container_width=True,
+                        width="stretch",
                     )
                 where = r.get("timecode") or (
                     f"page {r['page']}" if "page" in r else
@@ -441,7 +389,7 @@ with col1:
                     "Play here", key=f"drive_play_{i}_{file_id}"
                 ):
                     start = parse_qs(urlparse(r["drive_link"]).query).get("t", [""])[0]
-                    iframe(  # Drive's player takes the same ?t= as the result's link
+                    st.iframe(  # Drive's player takes the same ?t= as the result's link
                         f"https://drive.google.com/file/d/{file_id}/preview"
                         f"?authuser={quote(st.user.email or '')}"
                         + (f"&t={quote(start)}" if start else ""),
@@ -452,8 +400,6 @@ with col1:
     with st.expander(
         "Convert GDrive links to direct links", icon=":material/add_to_drive:"
     ):
-        import re
-
         links_area = st.empty()
 
         def clean_links(links):

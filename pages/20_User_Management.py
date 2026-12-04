@@ -19,11 +19,6 @@ supabase = get_supabase_client()
 
 
 # --- Data helpers ---
-def load_roles() -> list[str]:
-    result = supabase.table("app_roles").select("name").order("name").execute()
-    return [r["name"] for r in result.data]
-
-
 def load_roles_with_descriptions() -> list[dict]:
     result = supabase.table("app_roles").select("*").order("name").execute()
     return result.data
@@ -76,8 +71,10 @@ def delete_user(user_id: str):
     supabase.table("app_users").delete().eq("id", user_id).execute()
 
 
-# --- Load roles ---
-ALL_ROLES = load_roles()
+# --- Load roles and users once per run ---
+roles = load_roles_with_descriptions()
+ALL_ROLES = [r["name"] for r in roles]
+all_users = load_users()
 
 # --- Tabs ---
 users_tab, roles_tab, agents_tab, otps_tab = st.tabs(
@@ -93,31 +90,22 @@ with users_tab:
         new_roles = col_roles.multiselect("Roles", ALL_ROLES, default=["viewer"])
         col_btn.write("")
         col_btn.write("")
-        if col_btn.button("Add", type="primary", use_container_width=True):
+        if col_btn.button("Add", type="primary", width="stretch"):
             if new_email and "@" in new_email:
                 if not new_roles:
                     st.warning("Select at least one role.")
                 elif add_user(new_email.strip().lower(), new_roles):
-                    st.success(f"Added {new_email}")
                     st.rerun()
             else:
                 st.warning("Enter a valid email address.")
 
     st.divider()
 
-    # --- Load users first (needed for search options) ---
-    users = load_users()
-    all_emails = [u["email"] for u in users]
+    # --- Load users ---
+    users = all_users
 
     # --- Search / filter ---
     col_search, col_role_filter = st.columns([3, 1])
-
-    # search = col_search.selectbox(
-    #     label="Search users",
-    #     options=all_emails,
-    #     placeholder="Type to filter by email...",
-    #     label_visibility="collapsed",
-    # )
 
     search = col_search.text_input(
         label="Search users",
@@ -145,7 +133,6 @@ with users_tab:
         h_email.markdown("**Email**")
         h_roles.markdown("**Roles**")
         h_active.markdown("**Active**")
-        h_delete.markdown("")
 
         # --- User rows ---
         for user in users:
@@ -186,16 +173,13 @@ with users_tab:
                 update_user(uid, {"is_active": new_active})
                 st.rerun()
 
-            if is_super:
-                col_delete.write("")
-            else:
-                if col_delete.button(
-                    ":material/delete:",
-                    key=f"del_{uid}",
-                    use_container_width=True,
-                ):
-                    delete_user(uid)
-                    st.rerun()
+            if not is_super and col_delete.button(
+                ":material/delete:",
+                key=f"del_{uid}",
+                width="stretch",
+            ):
+                delete_user(uid)
+                st.rerun()
 
 # ==================== ROLES TAB ====================
 with roles_tab:
@@ -211,14 +195,13 @@ with roles_tab:
         col_btn.write("")
         col_btn.write("")
         if col_btn.button(
-            "Create", type="primary", use_container_width=True, key="create_role"
+            "Create", type="primary", width="stretch", key="create_role"
         ):
             if role_name:
                 clean_name = role_name.strip().lower().replace(" ", "_")
                 if clean_name in ALL_ROLES:
                     st.warning(f"Role '{clean_name}' already exists.")
                 elif add_role(clean_name, role_desc.strip()):
-                    st.success(f"Created role '{clean_name}'")
                     st.rerun()
             else:
                 st.warning("Enter a role name.")
@@ -226,15 +209,11 @@ with roles_tab:
     st.divider()
 
     # --- Existing roles ---
-    roles = load_roles_with_descriptions()
-    all_users = load_users()
-
     # Column headers
     h_name, h_desc, h_users, h_action = st.columns([2, 4, 1, 1])
     h_name.markdown("**Role**")
     h_desc.markdown("**Description**")
     h_users.markdown("**Users**")
-    h_action.markdown("")
 
     for role in roles:
         name = role["name"]
@@ -267,10 +246,9 @@ with roles_tab:
             if col_action.button(
                 ":material/delete:",
                 key=f"del_role_{name}",
-                use_container_width=True,
+                width="stretch",
             ):
                 delete_role(name)
-                st.success(f"Deleted role '{name}' and removed it from all users")
                 st.rerun()
 
 # ==================== REMOTE AGENTS TAB ====================
@@ -306,7 +284,6 @@ with agents_tab:
                     agent_name.strip().lower(), agent_url.strip(), agent_desc.strip()
                 ):
                     clear_cached_remote_agents()
-                    st.success(f"Added agent '{agent_name}'")
                     st.rerun()
             else:
                 st.warning("Name and URL are required.")
@@ -333,10 +310,10 @@ with agents_tab:
                 value=agent["url"],
                 key=f"url_{aid}",
                 label_visibility="collapsed",
-            )
+            ).strip().rstrip("/")
             if new_url != agent["url"]:
                 supabase.table("remote_agents").update(
-                    {"url": new_url.rstrip("/")}
+                    {"url": new_url}
                 ).eq("id", aid).execute()
                 # Clear cached remote agent
                 clear_cached_remote_agents()
@@ -388,7 +365,7 @@ with otps_tab:
         return result.data
 
     # Load all users for the multiselect (ensures consistent email options)
-    all_user_emails = sorted(u["email"] for u in load_users())
+    all_user_emails = sorted(u["email"] for u in all_users)
 
     # --- Add new OTP ---
     with st.expander("Add new OTP", icon=":material/add_circle:"):
@@ -419,7 +396,6 @@ with otps_tab:
                         "encrypted_secret": encrypt(new_secret.strip()),
                         "allowed_emails": new_allowed,
                     }).execute()
-                    st.success(f"Added OTP '{new_label}'")
                     st.rerun()
                 except Exception as e:
                     st.error(f"Failed to add OTP: {e}")
@@ -447,7 +423,6 @@ with otps_tab:
         h_label, h_emails, h_actions = st.columns([2, 4, 1])
         h_label.markdown("**Label**")
         h_emails.markdown("**Allowed users**")
-        h_actions.markdown("")
 
         for otp_row in otps:
             oid = otp_row["id"]

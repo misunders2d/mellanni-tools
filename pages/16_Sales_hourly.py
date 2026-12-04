@@ -12,13 +12,14 @@ from data import pantone_to_hex
 from login import require_login, require_role
 from modules import gcloud_modules as gc
 from modules.events import event_dates_list
-from modules.filter_modules import filter_dictionary
+from modules.filter_modules import filter_dictionary, selected_asins
 from modules.gcloud_modules import bigquery
 
 pacific = ZoneInfo("America/Los_Angeles")
 utc = ZoneInfo("UTC")
 US_MARKETPLACE_ID = "ATVPDKIKX0DER"
 ORDER_DIMENSION_COLUMNS = ("collection", "size", "color")
+EVENT_DATES = tuple(event_dates_list)
 
 st.set_page_config(page_title="Sales hourly", page_icon="media/logo.ico", layout="wide")
 require_login()
@@ -101,13 +102,11 @@ def get_hourly_baseline(
     asins: tuple[str, ...],
     sales_channels: tuple[str, ...],
     as_of_date: str,
-    event_dates: tuple[str, ...],
+    event_dates: tuple[date, ...],
 ):
     """Return avg units by Pacific hour, excluding event dates."""
     if not asins or not sales_channels:
         return pd.DataFrame(columns=["pacific_hour", "avg_units"])
-
-    bq_event_dates = [datetime.strptime(d, "%Y-%m-%d").date() for d in event_dates]
 
     query = """
         WITH date_grid AS (
@@ -153,16 +152,12 @@ def get_hourly_baseline(
                 "sales_channels", "STRING", [c.lower() for c in sales_channels]
             ),
             bigquery.ScalarQueryParameter("as_of_date", "DATE", as_of_date),
-            bigquery.ArrayQueryParameter("event_dates", "DATE", bq_event_dates),
+            bigquery.ArrayQueryParameter("event_dates", "DATE", list(event_dates)),
         ]
     )
 
-    try:
-        with gc.gcloud_connect() as client:
-            return client.query(query, job_config=job_config).to_dataframe()
-    except Exception as e:
-        st.warning(f"Failed to pull 30-day hourly average from BigQuery: {e}")
-        return pd.DataFrame(columns=["pacific_hour", "avg_units"])
+    with gc.gcloud_connect() as client:
+        return client.query(query, job_config=job_config).to_dataframe()
 
 
 @st.cache_data(
@@ -171,10 +166,9 @@ def get_hourly_baseline(
     show_spinner="Loading 30-day account hourly average...",
 )
 def get_account_hourly_baseline(
-    as_of_date: str, event_dates: tuple[str, ...]
+    as_of_date: str, event_dates: tuple[date, ...]
 ) -> pd.DataFrame:
     """Return account-level average units by Pacific hour for prior 30 days."""
-    bq_event_dates = [datetime.strptime(d, "%Y-%m-%d").date() for d in event_dates]
     query = """
         WITH date_grid AS (
             SELECT pacific_date
@@ -220,7 +214,7 @@ def get_account_hourly_baseline(
                 "marketplace_id", "STRING", US_MARKETPLACE_ID
             ),
             bigquery.ScalarQueryParameter("as_of_date", "DATE", as_of_date),
-            bigquery.ArrayQueryParameter("event_dates", "DATE", bq_event_dates),
+            bigquery.ArrayQueryParameter("event_dates", "DATE", list(event_dates)),
         ],
     )
 
@@ -306,6 +300,15 @@ def safe_ratio(numerator: float, denominator: float, multiplier: float = 1) -> f
     return numerator / denominator * multiplier if denominator else 0
 
 
+def baseline_dict(hourly_baseline: pd.DataFrame) -> dict[int, float]:
+    return dict(
+        zip(
+            hourly_baseline["pacific_hour"].astype(int),
+            hourly_baseline["avg_units"].astype(float),
+        )
+    )
+
+
 def plot_hourly_overview(
     df: pd.DataFrame,
     hourly_baseline: pd.DataFrame,
@@ -314,7 +317,9 @@ def plot_hourly_overview(
     if df.empty:
         return
 
-    chart_data = df.set_index("pacific_datetime").sort_index()
+    chart_data = df.groupby("pacific_datetime")[
+        ["unit_count", "ad_units", "ad_spend", "total_sales"]
+    ].sum()
     full_range = pd.date_range(
         chart_data.index.min().normalize(),
         chart_data.index.max().normalize() + pd.Timedelta(hours=23),
@@ -337,16 +342,7 @@ def plot_hourly_overview(
     total_units = unit_values("unit_count")
     ad_units = unit_values("ad_units")
     ad_spend = chart_values("ad_spend")
-    baseline_by_hour = (
-        dict(
-            zip(
-                hourly_baseline["pacific_hour"].astype(int),
-                hourly_baseline["avg_units"].astype(float),
-            )
-        )
-        if not hourly_baseline.empty
-        else {}
-    )
+    baseline_by_hour = baseline_dict(hourly_baseline)
     historical_avg_units = [
         round(baseline_by_hour.get(timestamp.hour, 0), 1)
         for timestamp in chart_data.index
@@ -632,23 +628,6 @@ def set_selected_time_window(clear_order_details: bool):
             st.session_state.end_time = datetime.combine(
                 time_now.date(), datetime.min.time()
             )
-        case "Last 7 days":
-            st.session_state.start_time = datetime.combine(
-                time_now.date() - timedelta(days=7), datetime.min.time()
-            )
-            st.session_state.end_time = datetime.combine(
-                time_now.date(), datetime.min.time()
-            )
-        case "Last week":
-            today = time_now.weekday() + 1
-            sunday = (time_now - timedelta(days=today)).date()
-            prev_sunday = sunday - timedelta(days=7)
-            st.session_state.start_time = datetime.combine(
-                prev_sunday, datetime.min.time()
-            )
-            st.session_state.end_time = datetime.combine(
-                sunday, datetime.min.time()
-            )
     if clear_order_details:
         st.session_state.pop("hourly_report", None)
 
@@ -661,46 +640,17 @@ def refresh_selected_time_window():
     set_selected_time_window(clear_order_details=False)
 
 
-def get_selected_asins(filtered_dict: pd.DataFrame) -> tuple[str, ...]:
-    return tuple(
-        sorted(
-            asin
-            for asin in filtered_dict["asin"].dropna().astype(str).unique().tolist()
-            if asin
-        )
-    )
-
-
 def normalize_sales_channels(sales_channels) -> tuple[str, ...]:
     return tuple(
         sorted({str(channel).strip().lower() for channel in sales_channels if channel})
     )
 
 
-def normalize_event_dates(events) -> tuple[str, ...]:
-    normalized = set()
-    for event_date in events or []:
-        if event_date is None:
-            continue
-        if isinstance(event_date, datetime):
-            normalized.add(event_date.date().isoformat())
-        elif isinstance(event_date, date):
-            normalized.add(event_date.isoformat())
-        else:
-            normalized.add(pd.to_datetime(event_date).date().isoformat())
-    return tuple(sorted(normalized))
-
-
 def plot_baseline_chart(hourly_baseline: pd.DataFrame):
     if hourly_baseline.empty:
         return
 
-    baseline_by_hour = dict(
-        zip(
-            hourly_baseline["pacific_hour"].astype(int),
-            hourly_baseline["avg_units"].astype(float),
-        )
-    )
+    baseline_by_hour = baseline_dict(hourly_baseline)
     x_axis_labels = [f"{hour:02d}:00" for hour in range(24)]
     baseline_values = [round(baseline_by_hour.get(hour, 0), 1) for hour in range(24)]
     options = {
@@ -872,12 +822,7 @@ def plot_chart(df: pd.DataFrame, hourly_baseline: pd.DataFrame | None = None):
         )
 
     if hourly_baseline is not None and not hourly_baseline.empty:
-        baseline_by_hour = dict(
-            zip(
-                hourly_baseline["pacific_hour"].astype(int),
-                hourly_baseline["avg_units"].astype(float),
-            )
-        )
+        baseline_by_hour = baseline_dict(hourly_baseline)
         baseline_values = [
             round(baseline_by_hour.get(ts.hour, 0), 1) for ts in resampled.index
         ]
@@ -944,32 +889,27 @@ start_time = start_time_col.datetime_input(
 end_time = end_time_col.datetime_input(
     label="End time (Pacific)", key="end_time", disabled=True
 )
-time_options = time_options_col.selectbox(
+time_options_col.selectbox(
     label="Quick Select Timeframe",
     options=[
-        # "Custom",
         "Today",
         "Yesterday",
         "Last 3 days",
-        # "Last 7 days",
-        # "Last week"
     ],
-    index=0,
     on_change=apply_options,
     key="time_options",
-    disabled=False,
 )
 
 refresh_overview = refresh_col.button(
     "Refresh overview",
     on_click=refresh_selected_time_window,
-    use_container_width=True,
+    width="stretch",
 )
 load_order_details = detail_button_col.button(
     detail_button_name,
     on_click=refresh_selected_time_window,
     type="primary",
-    use_container_width=True,
+    width="stretch",
 )
 with curr_time_col:
     time_slot = st.empty()
@@ -1009,7 +949,7 @@ if not overview_data.empty:
     try:
         overview_baseline = get_account_hourly_baseline(
             pd.to_datetime(start_time).date().isoformat(),
-            normalize_event_dates(event_dates_list),
+            EVENT_DATES,
         )
     except Exception as e:
         st.warning(f"Historical hourly average could not be loaded: {e}")
@@ -1114,7 +1054,7 @@ if "hourly_report" in st.session_state:
         filtered_dict: pd.DataFrame = filter_dictionary(
             coll_target=coll_select, size_target=size_select, color_target=color_select
         )
-        selected_asins = get_selected_asins(filtered_dict)
+        asins = selected_asins(filtered_dict)
         sales_channels = (
             st.session_state.hourly_report["sales-channel"].unique().tolist()
         )
@@ -1128,15 +1068,18 @@ if "hourly_report" in st.session_state:
         report_filtered = st.session_state.hourly_report.copy()
         selected_channels = normalize_sales_channels(sales_channel)
         report_filtered = report_filtered.loc[
-            (report_filtered["asin"].isin(selected_asins))
+            (report_filtered["asin"].isin(asins))
             & (report_filtered["sales-channel"].isin(sales_channel))
         ]
 
         baseline_as_of_date = str(datetime.now(pacific).date())
-        event_dates_key = normalize_event_dates(event_dates_list)
-        hourly_baseline = get_hourly_baseline(
-            selected_asins, selected_channels, baseline_as_of_date, event_dates_key
-        )
+        try:
+            hourly_baseline = get_hourly_baseline(
+                asins, selected_channels, baseline_as_of_date, EVENT_DATES
+            )
+        except Exception as e:
+            st.warning(f"Failed to pull 30-day hourly average from BigQuery: {e}")
+            hourly_baseline = pd.DataFrame(columns=["pacific_hour", "avg_units"])
         metric_area = st.container()
         chart_area = st.container()
         add_chart_area = st.container()

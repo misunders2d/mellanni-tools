@@ -2,11 +2,10 @@ import streamlit as st
 import pandas as pd
 import pandas_gbq
 import datetime
-from numpy import nan
 import re, time
 from modules import formatting as ff
-from google.cloud import bigquery
-from google.oauth2 import service_account
+from modules import gcloud_modules as gc
+from google.api_core.exceptions import NotFound
 
 st.set_page_config(
     page_title="SKU changelog",
@@ -35,10 +34,6 @@ require_login()
 if not st.user.email in markets_access:
     st.stop()
 
-GC_CREDENTIALS = service_account.Credentials.from_service_account_info(
-    st.secrets["gcp_service_account"]
-)
-client = bigquery.Client(credentials=GC_CREDENTIALS, project=GC_CREDENTIALS.project_id)
 NUM_DAYS = 60
 
 change_types = [
@@ -72,7 +67,6 @@ markets_match: dict = {
     "dictionaries": {
         "US": "`auxillary_development.dictionary`",
         "CA": "`auxillary_development.dictionary_ca`",
-        # 'EU':'`auxillary_development.dictionary_eu`',
         "DE": "`auxillary_development.dictionary_eu`",
         "FR": "`auxillary_development.dictionary_eu`",
         "ES": "`auxillary_development.dictionary_eu`",
@@ -85,7 +79,6 @@ markets_match: dict = {
     "changelogs": {
         "US": "`auxillary_development.sku_changelog`",
         "CA": "`auxillary_development.sku_changelog_ca`",
-        # 'EU':'`auxillary_development.sku_changelog_eu`',
         "DE": "`auxillary_development.sku_changelog_de`",
         "FR": "`auxillary_development.sku_changelog_fr`",
         "ES": "`auxillary_development.sku_changelog_es`",
@@ -96,7 +89,6 @@ markets_match: dict = {
         "Shopify": "`auxillary_development.dictionary_shp`",
     },
 }
-button_access = st.user.email in markets_access
 allowed_markets = [
     x
     for x in markets_match["dictionaries"].keys()
@@ -104,22 +96,14 @@ allowed_markets = [
 ]
 
 
-@st.cache_resource
+@st.cache_data(ttl=3600)
 def pull_dictionary(marketplace: str = "US") -> pd.DataFrame:
     columns = ", ".join(["sku", "asin", "collection", "size", "color"])
     dictionary_report = markets_match["dictionaries"].get(marketplace)
     query = f"SELECT {columns} FROM {dictionary_report}"
-    if dictionary_report is not None:
-        with bigquery.Client(
-            credentials=GC_CREDENTIALS, project=GC_CREDENTIALS.project_id
-        ) as client:
-            dictionary = client.query(query).result().to_dataframe()
-    else:
-        dictionary = pd.DataFrame()
-    return dictionary
+    return gc.query_df(query)
 
 
-# @st.cache_resource
 def pull_changes(
     marketplace: str = "US",
     start: datetime.date = (
@@ -130,22 +114,13 @@ def pull_changes(
     columns = ", ".join(["date", "sku", "change_type", "notes"])
     report = markets_match["changelogs"].get(marketplace)
     query = f'SELECT {columns} FROM {report} WHERE DATE(date) >= DATE("{start}") AND DATE(date) <= DATE("{end}")'
-    if report is not None:
-        try:
-            with bigquery.Client(
-                credentials=GC_CREDENTIALS, project=GC_CREDENTIALS.project_id
-            ) as client:
-                changes = client.query(query).result().to_dataframe()
-        except:
-            return pd.DataFrame(columns=["date", "sku", "change_type", "notes"])
-    else:
+    try:
+        return gc.query_df(query)
+    except NotFound:
         return pd.DataFrame(columns=["date", "sku", "change_type", "notes"])
-    return changes
 
 
-# @st.cache_resource
 def summarize_changes(changes: pd.DataFrame) -> pd.DataFrame:
-    # changes['notes'] = changes['notes'].replace('',nan)
     pivot = changes.pivot_table(
         values=["sku", "change_type", "date", "notes"],
         index=["collection"],
@@ -163,29 +138,12 @@ def summarize_changes(changes: pd.DataFrame) -> pd.DataFrame:
 def generate_skus(
     collections: list, sizes: list, colors: list, dictionary: pd.DataFrame
 ) -> None:
-    skus = (
-        dictionary[dictionary["collection"].isin(collections)]["sku"].unique().tolist()
-    )
-    if len(sizes) > 0:
-        skus = (
-            dictionary[
-                (dictionary["collection"].isin(collections))
-                & (dictionary["size"].isin(sizes))
-            ]["sku"]
-            .unique()
-            .tolist()
-        )
-    if len(colors) > 0:
-        skus = (
-            dictionary[
-                (dictionary["collection"].isin(collections))
-                & (dictionary["size"].isin(sizes))
-                & (dictionary["color"].isin(colors))
-            ]["sku"]
-            .unique()
-            .tolist()
-        )
-    return skus
+    mask = dictionary["collection"].isin(collections)
+    if sizes:
+        mask &= dictionary["size"].isin(sizes)
+    if colors:
+        mask &= dictionary["color"].isin(colors)
+    return dictionary[mask]["sku"].unique().tolist()
 
 
 def generate_collections_from_skus(skus: list, dictionary: pd.DataFrame) -> list:
@@ -203,42 +161,24 @@ def add_changes(
     date: datetime.date = (pd.to_datetime("today")).date(),
 ) -> None:
     changes_df = pd.DataFrame(
-        list(
-            zip(
-                [date for x in range(len(skus))],
-                skus,
-                [change_type for x in range(len(skus))],
-                [notes for x in range(len(skus))],
-            )
-        ),
-        columns=["date", "sku", "change_type", "notes"],
-    )
+        {"date": date, "sku": skus, "change_type": change_type, "notes": notes}
+    ).astype(str)
     target_report = markets_match["changelogs"].get(marketplace).replace("`", "")
-    columns = [x for x in changes_df.columns]
-    for c in columns:
-        changes_df[c] = changes_df[c].astype(str)
-    pandas_gbq.to_gbq(
-        project_id="mellanni-project-da",
-        dataframe=changes_df,
-        destination_table=target_report,
-        if_exists="append",
-        credentials=GC_CREDENTIALS,
-        progress_bar=False,
-    )
-    # changes_df.to_gbq(target_report, chunksize=1000, if_exists='replace', project_id = 'mellanni-project-da', progress_bar=True)
+    with gc.gcloud_connect() as client:
+        pandas_gbq.to_gbq(
+            changes_df,
+            target_report,
+            if_exists="append",
+            bigquery_client=client,
+            progress_bar=False,
+        )
     st.toast("Changes saved to BigQuery")
     st.balloons()
     time.sleep(2)
+    st.session_state.pop("warning", None)
     st.rerun()
-    return None
 
 
-def hide_df():
-    st.session_state.df_height = 1
-    return None
-
-
-# global change_types
 markets_row = st.container()
 selectors_row = st.container()
 summary_area = st.container()
@@ -281,81 +221,60 @@ change_types = sorted(change_types)
 change_types.append("Other, please specify in notes")
 
 change_type = change_type_col.selectbox(
-    "Select a change", options=change_types, index=change_types.index(change_types[-1])
+    "Select a change", options=change_types, index=len(change_types) - 1
 )
 notes = change_type_col.text_input("Add notes, if necessary")
 change_date = date_col.date_input("Date of the change", value="today")
-add_button = button_col.button(
-    "Add changes", type="primary", disabled=not button_access
-)  # , on_click=hide_df)
+add_button = button_col.button("Add changes", type="primary")
 
-st.session_state.changes = pull_changes(marketplace=marketplace)
-st.session_state.dictionary = pull_dictionary(marketplace=marketplace)
-st.session_state.changelog = pd.merge(
-    st.session_state.changes, st.session_state.dictionary, how="left", on="sku"
-)
-st.session_state.pivot = summarize_changes(st.session_state.changelog)
-result = ff.prepare_for_export([st.session_state.changelog], ["changes"])
+changes = pull_changes(marketplace=marketplace)
+dictionary = pull_dictionary(marketplace=marketplace)
+changelog = pd.merge(changes, dictionary, how="left", on="sku")
+pivot = summarize_changes(changelog)
+result = ff.prepare_for_export([changelog], ["changes"])
 st.download_button("Download changes", result, file_name="sku_changelog.xlsx")
 
 collection_list, size_list, color_list, sku_list = selectors_row.columns([2, 1, 1, 2])
-collections_filtered = sorted(
-    st.session_state.dictionary["collection"].sort_values().unique().tolist()
-)
-st.session_state.collections = collection_list.multiselect(
-    "Collection", collections_filtered
-)
+collections_filtered = sorted(dictionary["collection"].sort_values().unique().tolist())
+collections = collection_list.multiselect("Collection", collections_filtered)
 
 sizes_filtered = sorted(
-    st.session_state.dictionary[
-        st.session_state.dictionary["collection"].isin(st.session_state.collections)
-    ]["size"]
+    dictionary[dictionary["collection"].isin(collections)]["size"]
     .sort_values()
     .unique()
 )
-st.session_state.sizes = size_list.multiselect("Size", sizes_filtered)
+sizes = size_list.multiselect("Size", sizes_filtered)
 
 colors_filtered = (
-    st.session_state.dictionary[
-        (st.session_state.dictionary["collection"].isin(st.session_state.collections))
-        & (st.session_state.dictionary["size"].isin(st.session_state.sizes))
+    dictionary[
+        (dictionary["collection"].isin(collections)) & (dictionary["size"].isin(sizes))
     ]["color"]
     .sort_values()
     .unique()
 )
-st.session_state.colors = color_list.multiselect("Color", colors_filtered)
+colors = color_list.multiselect("Color", colors_filtered)
 
-skus_filtered = generate_skus(
-    st.session_state.collections,
-    st.session_state.sizes,
-    st.session_state.colors,
-    st.session_state.dictionary,
-)
+skus_filtered = generate_skus(collections, sizes, colors, dictionary)
 
-st.session_state.skus = sku_list.text_area(
+skus = sku_list.text_area(
     f"SKUs ({len(skus_filtered)} selected)", value=", ".join(skus_filtered)
 )
-st.session_state.skus = [
-    x.strip() for x in re.split("\n|,|;|\t", st.session_state.skus)
-]
-collections_from_skus = generate_collections_from_skus(
-    st.session_state.skus, st.session_state.dictionary
-)
+skus = [x.strip() for x in re.split("\n|,|;|\t", skus) if x.strip()]
+collections_from_skus = generate_collections_from_skus(skus, dictionary)
 
-if "df_height" not in st.session_state:
-    summary_area.write(f"Summary of latest changes for the past {NUM_DAYS} days")
-    df_area.dataframe(st.session_state.pivot, use_container_width=True, hide_index=True)
+summary_area.write(f"Summary of latest changes for the past {NUM_DAYS} days")
+df_area.dataframe(pivot, hide_index=True)
 collections_str = "\n".join(collections_from_skus)
 warning_text = f"""You are about to commit the following changes to {marketplace} changelog:
 Change: {change_type},
 Notes: {notes},
 Change date: {change_date}
-{len(st.session_state.skus)} skus impacted, including the following collections: {collections_str}
+{len(skus)} skus impacted, including the following collections: {collections_str}
 """
 
-if add_button:
+if add_button and skus:
     st.session_state.warning = True
+if "warning" in st.session_state and skus:
     st.text_area("Warning", value=warning_text, disabled=True, height=400)
-if "warning" in st.session_state:
     if st.button("Confirm"):
-        add_changes(st.session_state.skus, change_type, notes, marketplace, change_date)
+        add_changes(skus, change_type, notes, marketplace, change_date)

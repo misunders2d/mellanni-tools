@@ -30,7 +30,7 @@ def write_cache(path, frame, version=b"2", generation=b"test"):
     pq.write_table(table, path)
 
 
-def page_cache_functions(paths, fresh_data, wipe_forecast=False):
+def page_cache_functions(paths, fresh_data):
     tree = ast.parse(PAGE.read_text())
     functions = [
         node for node in tree.body if isinstance(node, ast.FunctionDef)
@@ -39,7 +39,7 @@ def page_cache_functions(paths, fresh_data, wipe_forecast=False):
     namespace = {
         "os": os, "pa": pa, "pq": pq, "st": st, "SalesTrendsData": SalesTrendsData,
         "events": {}, "event_dates_list": [], "get_sales_data": fresh_data,
-        "wipe_forecast": wipe_forecast, **paths,
+        **paths,
     }
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(PAGE), "exec"), namespace)
     return namespace
@@ -391,8 +391,7 @@ def test_cached_results_are_isolated_and_cache_is_bounded(monkeypatch):
     assert len(snapshot.cache) == 16
 
 
-@pytest.mark.parametrize("wipe_forecast", [False, True])
-def test_page_shares_snapshot_until_explicit_refresh(tmp_path, monkeypatch, wipe_forecast):
+def test_page_shares_snapshot_until_explicit_refresh(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cache = tmp_path / "temp"
     cache.mkdir()
@@ -408,7 +407,7 @@ def test_page_shares_snapshot_until_explicit_refresh(tmp_path, monkeypatch, wipe
         return frames([{"date": "2026-02-01", "units": 20}])
 
     # Exercise the actual cached page loader and refresh callback without auth/BQ.
-    namespace = page_cache_functions(paths, fresh_data, wipe_forecast)
+    namespace = page_cache_functions(paths, fresh_data)
     load = namespace["load_sales_snapshot"]
     load.clear()
     try:
@@ -416,7 +415,7 @@ def test_page_shares_snapshot_until_explicit_refresh(tmp_path, monkeypatch, wipe
         assert load() is original
         assert not refreshes
         namespace["clear_data"]()
-        assert Path(paths["forecast_tempfile"]).exists() is not wipe_forecast
+        assert not any(Path(path).exists() for path in paths.values())
         refreshed = load()
         assert refreshed is not original
         assert load() is refreshed
@@ -643,7 +642,8 @@ def test_full_page_starts_after_update_with_old_module_in_memory(
     module("common", events=event_source)
     dictionary = pd.DataFrame({"sku": ["SKU-A"], "asin": ["A"],
                                "collection": ["C"], "size": ["S"], "color": ["white"]})
-    module("modules.gcloud_modules", pull_dictionary=lambda: dictionary.copy())
+    module("modules.gcloud_modules", pull_dictionary=lambda: dictionary.copy(),
+           gcloud_connect=lambda: Warehouse())
     queries = []
 
     class Warehouse:

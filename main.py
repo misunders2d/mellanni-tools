@@ -5,7 +5,6 @@ from io import StringIO
 
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 
 from login import mcp_sign_in, require_login
 import time
@@ -19,9 +18,6 @@ st.set_page_config(
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-show_tool_calls = False
-thought_icon = ":material/lightbulb_2:"
 
 require_login()
 mcp_sign_in()  # only here, where Google login lands: other pages never redirect mid-work
@@ -50,6 +46,16 @@ a2a_scoped_token = a2a_secrets.get("scoped_token") or a2a_app_token
 # Signature principal is the registered client identity, not the end user.
 # End-user id travels in message metadata (caller_id/user_id below).
 a2a_principal = a2a_secrets.get("principal", "website:mellanni")
+a2a_auth = dict(
+    api_key=a2a_api_key,
+    app_token=a2a_app_token,
+    client_id=a2a_client_id,
+    agent_id=a2a_agent_id,
+    principal=a2a_principal,
+    key_id=a2a_key_id,
+    private_key_pem=a2a_private_key_pem,
+    scoped_token=a2a_scoped_token,
+)
 
 # --- User info ---
 if "email" in st.user and isinstance(st.user.email, str):
@@ -76,8 +82,7 @@ if "a2a_pending_task_id" not in st.session_state:
 
 def _render_table(csv_text: str):
     df = pd.read_csv(StringIO(csv_text))
-    st.dataframe(df, use_container_width=True, hide_index=True)
-    return df
+    st.dataframe(df, hide_index=True)
 
 
 def _render_file_artifact(file_info: dict, key_prefix: str):
@@ -94,10 +99,13 @@ def _render_file_artifact(file_info: dict, key_prefix: str):
         st.image(raw_data, caption=name)
     elif "html" in mime:
         html = raw_data.decode("utf-8", errors="replace")
-        components.html(html, height=600)
+        st.iframe(html, height=600)
     elif "csv" in mime or name.endswith(".csv"):
         csv_text = raw_data.decode("utf-8", errors="replace")
-        _render_table(csv_text)
+        try:
+            _render_table(csv_text)
+        except Exception:
+            st.code(csv_text)
     elif mime.startswith("text/") or name.endswith((".txt", ".md", ".json")):
         st.code(raw_data.decode("utf-8", errors="replace"))
 
@@ -110,22 +118,10 @@ def _render_file_artifact(file_info: dict, key_prefix: str):
     )
 
 
-def _render_artifact_message(message: dict, key_prefix: str):
-    artifact_type = message.get("type")
-    if artifact_type == "image":
-        st.image(message["content"])
-    elif artifact_type == "plot":
-        components.html(message["content"], height=600)
-    elif artifact_type == "table":
-        st.dataframe(message["content"], use_container_width=True, hide_index=True)
-    elif artifact_type == "file":
-        _render_file_artifact(message["content"], key_prefix)
-
-
 # --- Render chat history ---
 for idx, message in enumerate(st.session_state.messages):
     if message["role"] == "artifact":
-        _render_artifact_message(message, f"history_{idx}")
+        _render_file_artifact(message["content"], f"history_{idx}")
     else:
         with st.chat_message(
             message["role"],
@@ -171,36 +167,21 @@ if prompt := st.chat_input("Ask me what I can do ;)"):
                     a2a_message[:100],
                 )
 
+                # Consume the pending task id so a failed turn cannot resend it.
+                pending_task_id = st.session_state.a2a_pending_task_id
+                st.session_state.a2a_pending_task_id = None
                 rpc_response = asyncio.run(
                     send_message(
                         url=agent_url,
-                        api_key=a2a_api_key,
-                        app_token=a2a_app_token,
-                        client_id=a2a_client_id,
                         message=a2a_message,
                         context_id=st.session_state.a2a_context_id,
-                        task_id=st.session_state.a2a_pending_task_id,
+                        task_id=pending_task_id,
                         metadata=a2a_metadata,
-                        agent_id=a2a_agent_id,
-                        principal=a2a_principal,
-                        key_id=a2a_key_id,
-                        private_key_pem=a2a_private_key_pem,
-                        scoped_token=a2a_scoped_token,
+                        **a2a_auth,
                     )
                 )
 
-                parsed = parse_response(
-                    rpc_response,
-                    api_key=a2a_api_key,
-                    app_token=a2a_app_token,
-                    client_id=a2a_client_id,
-                    base_url=agent_url,
-                    agent_id=a2a_agent_id,
-                    principal=user_id,
-                    key_id=a2a_key_id,
-                    private_key_pem=a2a_private_key_pem,
-                    scoped_token=a2a_scoped_token,
-                )
+                parsed = parse_response(rpc_response, base_url=agent_url, **a2a_auth)
 
                 logger.info(
                     "A2A parsed: state=%s task_id=%s",
@@ -220,30 +201,10 @@ if prompt := st.chat_input("Ask me what I can do ;)"):
                         break
                     time.sleep(2.0)
                     rpc_response = asyncio.run(
-                        get_task(
-                            url=agent_url,
-                            task_id=parsed["task_id"],
-                            api_key=a2a_api_key,
-                            app_token=a2a_app_token,
-                            client_id=a2a_client_id,
-                            agent_id=a2a_agent_id,
-                            principal=a2a_principal,
-                            key_id=a2a_key_id,
-                            private_key_pem=a2a_private_key_pem,
-                            scoped_token=a2a_scoped_token,
-                        )
+                        get_task(url=agent_url, task_id=parsed["task_id"], **a2a_auth)
                     )
                     parsed = parse_response(
-                        rpc_response,
-                        api_key=a2a_api_key,
-                        app_token=a2a_app_token,
-                        client_id=a2a_client_id,
-                        base_url=agent_url,
-                        agent_id=a2a_agent_id,
-                        principal=a2a_principal,
-                        key_id=a2a_key_id,
-                        private_key_pem=a2a_private_key_pem,
-                        scoped_token=a2a_scoped_token,
+                        rpc_response, base_url=agent_url, **a2a_auth
                     )
                     logger.info("A2A poll: state=%s", parsed.get("state"))
 
@@ -264,50 +225,25 @@ if prompt := st.chat_input("Ask me what I can do ;)"):
                             {"role": "assistant", "content": parsed["text"]}
                         )
 
-                    if parsed.get("files"):
-                        for idx, file_info in enumerate(parsed["files"]):
-                            _render_file_artifact(file_info, f"live_{idx}")
-                            st.session_state.messages.append(
-                                {
-                                    "role": "artifact",
-                                    "type": "file",
-                                    "content": file_info,
-                                }
-                            )
-                    else:
-                        # Backward-compatible handling for parser outputs that
-                        # predate the generic file bucket.
-                        for img_data in parsed["images"]:
-                            st.image(img_data)
-                            st.session_state.messages.append(
-                                {"role": "artifact", "type": "image", "content": img_data}
-                            )
+                    for idx, file_info in enumerate(parsed["files"]):
+                        _render_file_artifact(file_info, f"live_{idx}")
+                        st.session_state.messages.append(
+                            {
+                                "role": "artifact",
+                                "type": "file",
+                                "content": file_info,
+                            }
+                        )
 
-                        for html_content in parsed["html"]:
-                            components.html(html_content, height=600)
-                            st.session_state.messages.append(
-                                {
-                                    "role": "artifact",
-                                    "type": "plot",
-                                    "content": html_content,
-                                }
-                            )
-
-                        for csv_text in parsed["tables"]:
-                            try:
-                                df = _render_table(csv_text)
-                                st.session_state.messages.append(
-                                    {"role": "artifact", "type": "table", "content": df}
-                                )
-                            except Exception:
-                                st.text(csv_text)
+                    if not parsed["text"] and not parsed["files"]:
+                        msg = f"No reply from the agent (state={parsed['state']}, task_id={parsed.get('task_id')})"
+                        st.warning(msg)
+                        st.session_state.messages.append({"role": "assistant", "content": msg})
 
                     # Handle input_required state (A2A spec spells it with hyphen)
                     if parsed["state"] in {"input_required", "input-required"}:
                         st.session_state.a2a_pending_task_id = parsed.get("task_id")
                         st.info("The agent needs more information. Please respond above.")
-                    else:
-                        st.session_state.a2a_pending_task_id = None
 
             except Exception as e:
                 error_message = f"Failed to reach the remote agent: {e}"

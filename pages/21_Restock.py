@@ -49,12 +49,12 @@ def dataframe_signature(df: pd.DataFrame, columns: list[str]) -> tuple:
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def load_restock_inputs(cache_day: str, long_term_days: int, history_days: int) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, tuple]:
-    days_to_pull = max(long_term_days + 90, history_days + 1)
+def load_restock_inputs(cache_day: str, long_term_days: int) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, tuple]:
+    days_to_pull = long_term_days + 90
     with gc.gcloud_connect() as client:
         sales = rd.query_dataframe(client, rd.build_sales_query(days_to_pull))
         inventory = rd.query_dataframe(client, rd.build_inventory_query(days_to_pull))
-    dictionary = gc.pull_dictionary(market="US", full=False)
+    dictionary = gc.query_dictionary(market="US")
     input_signature = (
         dataframe_signature(sales, ["date", "asin", "unit_sales", "dollar_sales"]),
         dataframe_signature(inventory, ["date", "asin", "available", "fba_inventory", "inbound_shipped", "total_inventory"]),
@@ -66,10 +66,9 @@ def load_restock_inputs(cache_day: str, long_term_days: int, history_days: int) 
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_sp_inventory_snapshot(
     cache_day: str,
-    force_fresh: bool = False,
-    force_token: str = "",
+    _force_fresh: bool = False,
 ) -> tuple[pd.DataFrame, str | None, str]:
-    result = spapi_inventory.request_inventory_report(force_fresh=force_fresh)
+    result = spapi_inventory.request_inventory_report(force_fresh=_force_fresh)
     normalized = rd.normalize_sp_inventory_report(result.data, snapshot_date=cache_day)
     current = rd.aggregate_inventory_history(normalized)
     return current, result.report_id, result.generated_at.isoformat()
@@ -82,20 +81,6 @@ def load_event_inputs(cache_day: str) -> tuple[pd.DataFrame, pd.DataFrame, list[
     event_dates = rd.expand_event_dates(calendar)
     signature = event_signature(calendar, performance)
     return calendar, performance, event_dates, signature
-
-
-def selected_asins_from_dictionary(dictionary: pd.DataFrame) -> tuple[str, ...]:
-    if dictionary.empty or "asin" not in dictionary.columns:
-        return tuple()
-    return tuple(
-        sorted(
-            {
-                str(asin).strip()
-                for asin in dictionary["asin"].dropna().astype(str).tolist()
-                if str(asin).strip()
-            }
-        )
-    )
 
 
 def event_signature(calendar: pd.DataFrame, performance: pd.DataFrame) -> tuple:
@@ -120,7 +105,6 @@ def build_restock_summary_cached(
     _event_dates: list[date],
     _event_calendar: pd.DataFrame,
     _event_performance: pd.DataFrame,
-    selected_asins: tuple[str, ...] | None,
 ) -> pd.DataFrame:
     # DataFrame/config args are intentionally excluded from Streamlit hashing;
     # cache_key carries their stable signatures. This avoids re-hashing large
@@ -133,7 +117,6 @@ def build_restock_summary_cached(
         event_dates=_event_dates,
         event_calendar=_event_calendar,
         event_performance=_event_performance,
-        selected_asins=selected_asins,
     )
 
 
@@ -209,8 +192,7 @@ def render_card(
     )
     opts = rd.make_inventory_chart_options(series, asin, alert=alert)
     st_echarts(opts, height="210px", key=f"restock_{asin}")
-    projected_values = series.get("projected_inventory", pd.Series(dtype=float)).dropna()
-    projected_remaining = float(projected_values.iloc[-1]) if not projected_values.empty else float(row.get("projected_inventory_30d", 0) or 0)
+    projected_remaining = float(series["projected_inventory"].dropna().iloc[-1])
     with st.expander(f"SKUs ({int(row['sku_count'])})", expanded=False):
         st.write(row.get("skus", ""))
         st.caption(
@@ -240,15 +222,12 @@ if refresh:
     load_sp_inventory_snapshot.clear()
     load_event_inputs.clear()
     build_restock_summary_cached.clear()
-    st.rerun()
 
 cache_day = date.today().isoformat()
 
-force_token = ""
 if force_spapi_refresh:
     load_sp_inventory_snapshot.clear()
     build_restock_summary_cached.clear()
-    force_token = pd.Timestamp.utcnow().isoformat()
 
 # Keep the cached base at the full UI horizon. UI projection-day changes only
 # affect visible card charts/captions, not the expensive base summary cache.
@@ -256,9 +235,7 @@ config = rd.RestockConfig(
     top_n=5000,
     long_term_days=int(long_term_days),
     short_term_days=int(short_term_days),
-    history_days=30,
     projection_days=BASE_PROJECTION_DAYS,
-    alert_days=int(alert_days),
     include_events=include_events,
 )
 
@@ -267,7 +244,6 @@ try:
         sales_df, raw_inventory_df, dictionary_df, input_sig = load_restock_inputs(
             cache_day,
             int(long_term_days),
-            30,
         )
 except Exception as exc:
     st.error(f"Could not load Restock data: {exc}")
@@ -282,8 +258,7 @@ try:
     with st.spinner("Loading SP-API current inventory report..."):
         sp_current_inventory, sp_report_id, sp_generated_at = load_sp_inventory_snapshot(
             cache_day,
-            force_fresh=force_spapi_refresh,
-            force_token=force_token,
+            _force_fresh=force_spapi_refresh,
         )
     if not sp_current_inventory.empty:
         inventory_history = rd.apply_current_inventory_snapshot(inventory_history, sp_current_inventory)
@@ -330,7 +305,6 @@ filtered_dictionary = filter_dictionary(
 has_dictionary_filter = bool(
     st.session_state.get("sel_col") or st.session_state.get("sel_size") or st.session_state.get("sel_color")
 )
-selected_asins = selected_asins_from_dictionary(filtered_dictionary) if has_dictionary_filter else None
 summary_cache_key = (
     "restock_base_summary_v4",
     cache_day,
@@ -360,9 +334,10 @@ with st.spinner("Calculating Restock base summary..."):
         _event_dates=event_dates,
         _event_calendar=event_calendar,
         _event_performance=event_performance,
-        selected_asins=None,
     )
-summary = rd.filter_summary_by_asins(base_summary, selected_asins) if has_dictionary_filter else base_summary
+summary = rd.filter_summary_by_asins(
+    base_summary, filtered_dictionary["asin"].dropna() if has_dictionary_filter else None
+)
 summary = rd.apply_alert_threshold(summary, int(alert_days))
 
 search = st.text_input("Secondary search (ASIN / title / SKU)", value="").strip().lower()

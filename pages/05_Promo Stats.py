@@ -2,7 +2,6 @@ import streamlit as st
 import pandas as pd
 import re
 from google.cloud import bigquery  # pip install google-cloud-bigquery
-from google.oauth2 import service_account
 from modules import gcloud_modules as gc
 from modules import formatting as ff
 import pytz
@@ -58,7 +57,7 @@ negative_filter = bad_chars + ld_promos
 negative_filter = [x.replace("%", "") for x in negative_filter]
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=3600)
 def read_promos(
     report="reports",
     table="promotions",
@@ -69,31 +68,33 @@ def read_promos(
     coupons=False,
 ):
     prefix_sql = f"SELECT shipment_date, description, amazon_order_id, item_promotion_discount FROM `{report}.{table}`"
-    if coupons:
-        negative_filter.remove("VPC-")
-        negative_filter.remove("DCMS")
-        negative_filter.remove("Mellanni")
-    negative_str = (
-        f"""WHERE NOT REGEXP_CONTAINS({column},"{'|'.join(negative_filter)}")"""
+    patterns = (
+        [x for x in negative_filter if x not in ("VPC-", "DCMS", "Mellanni")]
+        if coupons
+        else negative_filter
     )
+    negative_str = f"""WHERE NOT REGEXP_CONTAINS({column},"{'|'.join(patterns)}")"""
 
     query = f"{prefix_sql} {negative_str}"
+    job_config = None
     if code_list:
-        code_str = f""" AND REGEXP_CONTAINS({column},"{'|'.join(code_list)}")"""
-        query += code_str
+        query += f" AND REGEXP_CONTAINS({column}, @codes)"
+        job_config = bigquery.QueryJobConfig(
+            query_parameters=[
+                bigquery.ScalarQueryParameter(
+                    "codes", "STRING", "|".join(map(re.escape, code_list))
+                ),
+            ]
+        )
     if all([start is not None, end is not None]):
         start, end = pd.to_datetime(start).date(), pd.to_datetime(end).date()
         date_str = f' AND (DATE(shipment_date) >= DATE("{start}") AND DATE(shipment_date) <= DATE("{end}"))'
         query += date_str
 
-    client = gc.gcloud_connect()
-    query_job = client.query(query)  # Make an API request.
-    data = query_job.result().to_dataframe()
-    client.close()
-    return data
+    return gc.query_df(query, job_config)
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=3600)
 def read_all_orders(
     order_list, report="reports", table="all_orders", skus=False
 ) -> pd.DataFrame:
@@ -128,15 +129,11 @@ def read_all_orders(
         "is_business_order",
         "buyer_company_name",
     ]
-    order_str = '","'.join(order_list)
     column_str = ", ".join(column_list)
     if skus:
-        chunk_size = 100_000
-        chunks = len(order_list) // chunk_size + 1
-        order_chunks = []
-        for c in range(chunks):
-            chunk = order_list[c * chunk_size : (c + 1) * chunk_size]
-            order_chunks.append(chunk)
+        order_chunks = [
+            order_list[i : i + 100_000] for i in range(0, len(order_list), 100_000)
+        ]
         df = pd.DataFrame()
 
         query = f"""SELECT
@@ -147,10 +144,6 @@ def read_all_orders(
                     FROM `{report}.{table}`
                     WHERE amazon_order_id IN UNNEST (@orders)
                     GROUP BY asin"""
-        # ORDER BY sales
-        # DESC
-        # '''
-        client = gc.gcloud_connect()
         for chunk in order_chunks:
             job_config = bigquery.QueryJobConfig(
                 query_parameters=[
@@ -158,15 +151,11 @@ def read_all_orders(
                 ]
             )
 
-            query_job = client.query(
-                query, job_config=job_config
-            )  # Make an API request.
-            orders = query_job.result().to_dataframe()
-            df = pd.concat([df, orders])
-        client.close()
+            df = pd.concat([df, gc.query_df(query, job_config)])
         df = df.pivot_table(
             values=["quantity", "sales", "discount"], index="asin", aggfunc="sum"
         ).reset_index()
+        return df.rename(columns={"sales": "Sales, $", "discount": "Discount, $"})
 
     else:
         query = f"""SELECT {column_str} FROM `{report}.{table}` WHERE amazon_order_id IN UNNEST (@orders)"""
@@ -175,15 +164,7 @@ def read_all_orders(
                 bigquery.ArrayQueryParameter("orders", "STRING", order_list),
             ]
         )
-        client = gc.gcloud_connect()
-        query_job = client.query(query, job_config=job_config)  # Make an API request.
-        orders = query_job.result().to_dataframe()
-        client.close()
-    if skus:
-        df.rename(
-            columns={"sales": "Sales, $", "discount": "Discount, $"}, inplace=True
-        )
-        return df
+        orders = gc.query_df(query, job_config)
     orders["purchase_date"] = (
         orders["purchase_date"].dt.tz_convert(pacific).dt.tz_localize(None).dt.date
     )
@@ -200,13 +181,10 @@ def read_all_orders(
     return orders_pivot
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=3600)
 def read_attribution(report="reports", table="attribution", start=None, end=None):
     query = f'SELECT * FROM `{report}.{table}` WHERE DATE(date) BETWEEN DATE("{start}") AND DATE("{end}")'
-    client = gc.gcloud_connect()
-    query_job = client.query(query)  # Make an API request.
-    data = query_job.result().to_dataframe()
-    client.close()
+    data = gc.query_df(query)
     data["date"] = pd.to_datetime(data["date"], format="mixed", yearfirst=True)
     data = data.sort_values("date")
     data = data.rename(
@@ -219,18 +197,16 @@ def read_attribution(report="reports", table="attribution", start=None, end=None
     numerics = ["int", "float"]
     num_cols = data.select_dtypes(include=numerics).columns
     float_cols = data.select_dtypes("float").columns
-    # int_cols = data.select_dtypes('int').columns
     data_pivot = data.pivot_table(
         values=num_cols, index="ad_group_name", aggfunc="sum"
     ).reset_index()
     data_pivot[float_cols] = round(data_pivot[float_cols], 2)
-    # data_pivot.rename(columns = {'_14_day_total_sales':'Sales, $','_14_day_total_units_sold':'quantity'}, inplace = True)
     data_pivot["Discount, $"] = 0
     data_pivot = data_pivot.sort_values("Sales, $", ascending=False)
     return data_pivot, data
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=3600)
 def process_data(code_list=None, start=None, end=None, coupons=False, skus=False):
     def sort_and_split(x):
         x = [i for i in x if i != " "]
@@ -309,14 +285,6 @@ def process_data(code_list=None, start=None, end=None, coupons=False, skus=False
     return total, full
 
 
-# def prepare_for_export(dfs,sheet_names):
-#     output = BytesIO()
-#     with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
-#         for df,sheet_name in list(zip(dfs,sheet_names)):
-#             df.to_excel(writer, sheet_name = sheet_name, index = False)
-#             ff.format_header(df,writer,sheet_name)
-#     return output.getvalue()
-
 end = pd.to_datetime("today")
 start = end - pd.to_timedelta(180, "days")
 
@@ -328,22 +296,17 @@ coupons = col3.checkbox("Include coupons\n(will take MUCH longer)?")
 
 codes = re.split(" |,|\n", col2.text_area("Input codes to search"))
 if col2.button("Get promo\ncode stats"):
-    st.session_state.file_name, st.session_state.sheet_name = (
+    st.session_state.promo_file_name, st.session_state.sheet_name = (
         "Promo_report.xlsx",
         "Promos",
     )
     codes = [x for x in codes if x != ""]
     with st.spinner("Please wait, pulling information..."):
-        if codes == []:
-            st.session_state.processed_data, st.session_state.full = process_data(
-                code_list=None, start=d_from, end=d_to
-            )
-        else:
-            st.session_state.processed_data, st.session_state.full = process_data(
-                code_list=codes, start=d_from, end=d_to
-            )
+        st.session_state.processed_data, st.session_state.full = process_data(
+            code_list=codes or None, start=d_from, end=d_to
+        )
 if col2.button("Get Attribution data"):
-    st.session_state.file_name, st.session_state.sheet_name = (
+    st.session_state.promo_file_name, st.session_state.sheet_name = (
         "Attribution_report.xlsx",
         ["Total", "Daily"],
     )
@@ -352,7 +315,7 @@ if col2.button("Get Attribution data"):
     st.session_state.processed_data = [data[0], data[1]]
 
 if col3.button("Get SKU data"):
-    st.session_state.file_name, st.session_state.sheet_name = "SKU_report.xlsx", "SKUs"
+    st.session_state.promo_file_name, st.session_state.sheet_name = "SKU_report.xlsx", "SKUs"
     st.session_state.processed_data, st.session_state.full = process_data(
         code_list=None, start=d_from, end=d_to, coupons=coupons, skus=True
     )
@@ -377,7 +340,7 @@ if "processed_data" in st.session_state and not isinstance(
         )
     st.write(display)
 
-    st.download_button("Download results", result, file_name=st.session_state.file_name)
+    st.download_button("Download results", result, file_name=st.session_state.promo_file_name)
     sales = round(display["Sales, $"].sum(), 2)
     discount = round(display["Discount, $"].sum(), 2)
     units = display["quantity"].sum()
@@ -391,3 +354,5 @@ if "processed_data" in st.session_state and not isinstance(
     metric2.metric(
         "Discount, $ and %", "{:.1%}".format(percentage), label_visibility="hidden"
     )
+elif isinstance(st.session_state.get("processed_data"), str):
+    st.warning(st.session_state.processed_data)

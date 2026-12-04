@@ -144,25 +144,10 @@ PROMPT_EXAMPLE = {
 
 def calculate_cost(response, resolution, image=True):
     price_dict = {"512": 0.045, "1K": 0.067, "2K": 0.101, "4K": 0.151}
-    try:
-        input_tokens = 0
-        if response.usage_metadata and response.usage_metadata.prompt_token_count:
-            input_tokens += response.usage_metadata.prompt_token_count
-
-        output_tokens = 0
-        if response.usage_metadata and response.usage_metadata.candidates_token_count:
-            output_tokens += response.usage_metadata.candidates_token_count
-
-        image_cost = price_dict.get(resolution, 0) if image else 0
-
-        total_cost = (input_tokens * 0.5 / 1_000_000) + image_cost
-        return total_cost
-    except Exception as e:
-        return str(e)
-
-
-def update_current_prompt(new_prompt: str):
-    st.session_state.current_prompt = new_prompt
+    usage = response.usage_metadata
+    input_tokens = (usage.prompt_token_count or 0) if usage else 0
+    image_cost = price_dict.get(resolution, 0) if image else 0
+    return input_tokens * 0.5 / 1_000_000 + image_cost
 
 
 def generate_prompt(
@@ -275,8 +260,6 @@ def generate_openai_image(
 ):
     try:
         client = OpenAI(api_key=st.secrets["OPENAI_IMAGE_API_KEY"])
-        size = openai_size
-        quality = openai_quality
 
         prompt = master_prompt[0] if isinstance(master_prompt, tuple) else master_prompt
         image_inputs = []
@@ -302,8 +285,8 @@ def generate_openai_image(
         common = dict(
             model=OPENAI_IMAGE_MODEL,
             prompt=prompt,
-            size=size,
-            quality=quality,
+            size=openai_size,
+            quality=openai_quality,
             n=1,
         )
 
@@ -414,25 +397,26 @@ with bedroom_tab:
                         "Failed to generate the decor suggestions. Please try again."
                     )
                 else:
-                    final_image, total_cost = generation
+                    final_image, _ = generation
                     if not isinstance(final_image, Image.Image):
                         st.warning(str(final_image))
-                        st.stop()
-                    base_image_colum.image(base_image)
-                    result_image_colum.image(
-                        final_image,
-                        caption="Suggested decor",
-                    )
-                    with preview_area:
-                        image_comparison(
-                            img1=base_image,  # type: ignore
-                            img2=final_image,  # type: ignore
-                            label1="Original image",
-                            label2="Suggested decor",
-                            make_responsive=True,
-                            width=800,
-                            starting_position=80,
+                    else:
+                        base_image_colum.image(base_image)
+                        result_image_colum.image(
+                            final_image,
+                            caption="Suggested decor",
                         )
+                        with preview_area:
+                            image_comparison(
+                                img1=base_image,  # type: ignore
+                                img2=final_image,  # type: ignore
+                                label1="Original image",
+                                label2="Suggested decor",
+                                make_responsive=True,
+                                width=800,
+                                starting_position=80,
+                                in_memory=True,
+                            )
 
     else:
         st.info("Please upload (or take a picture of) a bedroom image to proceed.")
@@ -460,7 +444,6 @@ with photoshop_tab:
                 "5:4",
                 "8:1",
                 "9:16",
-                "16:9",
                 "21:9",
             ],
         )
@@ -488,14 +471,13 @@ with photoshop_tab:
         openai_quality = quality_col.selectbox(
             label="Select quality", options=OPENAI_QUALITIES
         )
-    prompt_kwargs: dict[str, Any] = {}
 
     input_cols, result_cols = st.columns([2, 4])
     prompt_input = prompt_input_col.text_area(
         label="What do you want to do?",
         value=st.session_state.current_prompt,
     )
-    prompt_kwargs = {"master_prompt": prompt_input}
+    prompt_kwargs: dict[str, Any] = {"master_prompt": prompt_input}
     main_image_input = input_cols.file_uploader(
         "Upload the image you want to edit (optional)", type=["jpg", "jpeg", "png"]
     )
@@ -522,39 +504,36 @@ with photoshop_tab:
 
     if result_cols.button(label="Generate!", type="primary"):
         if not prompt_input:
-            st.warning("No prompt detected.")
-            st.stop()
-
-        spinner_label = (
-            "Please wait, NanoBanana is working..."
-            if image_model == MODEL_NANOBANANA
-            else "Please wait, gpt-image-2 is working..."
-        )
-        with st.spinner(spinner_label):
-            generation = generate_image(**prompt_kwargs)
-            if not generation:
-                result_cols.error(
-                    "Failed to generate the decor suggestions. Please try again."
-                )
-            else:
-                final_image, _ = generation
-                if not isinstance(final_image, Image.Image):
-                    result_cols.warning(str(final_image))
-                else:
-                    slot = (
-                        "gemini_result"
-                        if image_model == MODEL_NANOBANANA
-                        else "openai_result"
+            result_cols.warning("No prompt detected.")
+        else:
+            spinner_label = (
+                "Please wait, NanoBanana is working..."
+                if image_model == MODEL_NANOBANANA
+                else "Please wait, gpt-image-2 is working..."
+            )
+            with st.spinner(spinner_label):
+                generation = generate_image(**prompt_kwargs)
+                if not generation:
+                    result_cols.error(
+                        "Failed to generate the decor suggestions. Please try again."
                     )
-                    st.session_state[slot] = generation
+                else:
+                    final_image, _ = generation
+                    if not isinstance(final_image, Image.Image):
+                        result_cols.warning(str(final_image))
+                    else:
+                        slot = (
+                            "gemini_result"
+                            if image_model == MODEL_NANOBANANA
+                            else "openai_result"
+                        )
+                        st.session_state[slot] = generation
 
     gemini_col, openai_col = result_cols.columns(2)
 
     def _img_to_bytes(pil_img: Image.Image) -> tuple[bytes, str]:
         """Convert PIL Image to bytes, preserving original format. Returns (bytes, format)."""
         fmt = (pil_img.format or "PNG").upper()
-        if fmt == "JPEG":
-            fmt = "JPEG"
         buf = BytesIO()
         pil_img.save(buf, format=fmt)
         buf.seek(0)
@@ -562,37 +541,26 @@ with photoshop_tab:
 
     _MIME_MAP = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 
-    if st.session_state.gemini_result is not None:
-        img, cost = st.session_state.gemini_result
-        gemini_col.image(img, caption="Nanobanana (Gemini)")
-        gemini_col.write(f"Cost: ${cost:.5f}")
+    for slot, col, caption, stem, clear_label, clear_key in (
+        ("gemini_result", gemini_col, MODEL_NANOBANANA, "nanobanana_result", "Clear Gemini", "clear_gemini"),
+        ("openai_result", openai_col, MODEL_GPT_IMAGE, "gpt_image_result", "Clear OpenAI", "clear_openai"),
+    ):
+        if st.session_state[slot] is None:
+            continue
+        img, cost = st.session_state[slot]
+        col.image(img, caption=caption)
+        col.write(f"Cost: ${cost:.5f}")
         img_bytes, fmt = _img_to_bytes(img)
         ext = fmt.lower()
-        gemini_col.download_button(
+        col.download_button(
             "Download full size",
             data=img_bytes,
-            file_name=f"nanobanana_result.{ext}",
+            file_name=f"{stem}.{ext}",
             mime=_MIME_MAP.get(fmt, "application/octet-stream"),
             type="primary",
         )
-        if gemini_col.button("Clear Gemini", key="clear_gemini"):
-            st.session_state.gemini_result = None
-            st.rerun()
-    if st.session_state.openai_result is not None:
-        img, cost = st.session_state.openai_result
-        openai_col.image(img, caption="GPT Image (OpenAI)")
-        openai_col.write(f"Cost: ${cost:.5f}")
-        img_bytes, fmt = _img_to_bytes(img)
-        ext = fmt.lower()
-        openai_col.download_button(
-            "Download full size",
-            data=img_bytes,
-            file_name=f"gpt_image_result.{ext}",
-            mime=_MIME_MAP.get(fmt, "application/octet-stream"),
-            type="primary",
-        )
-        if openai_col.button("Clear OpenAI", key="clear_openai"):
-            st.session_state.openai_result = None
+        if col.button(clear_label, key=clear_key):
+            st.session_state[slot] = None
             st.rerun()
     if result_cols.button(label="Help me write", type="secondary"):
         improve_kwargs = dict(prompt_kwargs)
@@ -612,8 +580,7 @@ with photoshop_tab:
                     "Failed to generate the decor suggestions. Please try again."
                 )
             else:
-                result, total_cost = generation
+                result, _ = generation
                 if isinstance(result, str):
-                    update_current_prompt(new_prompt=prompt_input + "\n" + result)
-                    st.write("Check the updated prompt in the input window")
+                    st.session_state.current_prompt = prompt_input + "\n" + result
                     st.rerun()

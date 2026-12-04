@@ -1,13 +1,9 @@
-import os
-import re
-
 import streamlit as st
 from google import genai
 from google.genai import types
-from openai import NotFoundError, OpenAI
 
 from login import require_login
-from modules.keepa_modules import get_product_details
+from modules.keepa_modules import extract_asins, get_product_details
 
 st.set_page_config(
     page_title="Competitor analysis",
@@ -17,15 +13,13 @@ st.set_page_config(
 )
 
 
-API_KEY = os.getenv("OPENAI_SUMMARIZER_KEY")
-KEEPA_KEY = os.getenv("KEEPA_KEY")
 HEIGHT = 250
 
 
 require_login()
 
 
-def generate_prompt(items, props):
+def generate_prompt(items, props, instructions):
     details = [types.Part(text = instructions)]
     product = ""
     for item in items:
@@ -58,7 +52,8 @@ def generate_prompt(items, props):
     return details
 
 
-def compare_products(details, instructions, props, test=False):
+def compare_products(details, props):
+    st.session_state.result = ""
     props_used = ", ".join([x for x in props if props[x] == True])  # type: ignore
     debug_area.write(
         f"The following props are used: {props_used}"
@@ -79,21 +74,17 @@ def compare_products(details, instructions, props, test=False):
         return
 
     with response_area.chat_message("assistant", avatar="media/logo.ico"):
-        if response.candidates and response.candidates[0].content and response.candidates[0].content.parts:
-            parts =response.candidates[0].content.parts
-            for part in parts:
-                if part.text:
-                    st.write(part.text)
-                    st.session_state.result += part.text
+        parts =response.candidates[0].content.parts
+        for part in parts:
+            if part.text:
+                st.write(part.text)
+                st.session_state.result += part.text
     return None
 
 
 ############# MAIN PAGE ##########################
-try:
-    with open("data/instructions.txt", "r") as instr:
-        st.session_state.INSTRUCTIONS = instr.read()
-except Exception as e:
-    st.write(e)
+with open("data/instructions.txt", "r") as instr:
+    default_instructions = instr.read()
 if 'result' not in st.session_state:
     st.session_state['result'] = ''
 
@@ -118,11 +109,11 @@ props_values = [
     price_check,
     sales_check,
 ]
-props = {key: value for key, value in dict(zip(props_names, props_values)).items()}
+props = dict(zip(props_names, props_values))
 
 if not image_check:
     st.warning("You deselected the image, please update your prompt accordingly!")
-    st.session_state.INSTRUCTIONS = "Tell me about these products"
+    default_instructions = "Tell me about these products"
 
 asins_input = asin_col.text_area(
     "Products",
@@ -131,28 +122,25 @@ asins_input = asin_col.text_area(
 )
 instructions = instr_col.text_area(
     "Instructions (ask the bot anything about the products)",
-    value=st.session_state.INSTRUCTIONS,
+    value=default_instructions,
     height=HEIGHT,
 )
 
 if st.button("Analyze"):
-    asins_str = re.split(" |,|\n|\t", asins_input)
-    asins = []
-    for asin in asins_str:
-        asin_group = re.search("([A-Z0-9]{10})", asin)
-        if asin_group:
-            asins.append(asin_group.group().strip())
+    asins = extract_asins(asins_input)
 
     if len(asins) == 0:
         st.error("No products to research")
     else:
         items = get_product_details(asins)
-        details = generate_prompt(items, props)
-        # st.write(details)
+        details = generate_prompt(items, props, instructions)
         try:
-            compare_products(details, instructions, props, test=False)
-        except NotFoundError as e:
-            st.write(e)
+            compare_products(details, props)
+        except genai.errors.APIError as e:
+            st.error(e)
         st.download_button(
-            "Save results", data=st.session_state.result, file_name="results.md"
+            "Save results",
+            data=st.session_state.result,
+            file_name="results.md",
+            on_click="ignore",
         )

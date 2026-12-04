@@ -1,7 +1,5 @@
-import asyncio
 import difflib
 import textwrap
-from typing import Any
 
 import streamlit as st
 from PIL import ImageFont
@@ -11,7 +9,6 @@ from modules import gcloud_modules as gc
 
 font = ImageFont.load_default()
 import os
-from io import BytesIO
 
 import numpy as np
 import pandas as pd
@@ -19,7 +16,7 @@ from barcode import Code39, Code128
 from barcode.writer import ImageWriter
 from fpdf import FPDF
 
-from login import require_login
+from login import get_current_user, require_login
 
 require_login()
 
@@ -38,18 +35,21 @@ options_itf = {
     "text_distance": 4,
     "font": font,
 }
-itf_columns = ["SKU", "Quantity", "UPC", "FNSKU"]
-template = pd.DataFrame(
-    data=[
-        [
-            "sample SKU",
-            "required quantity of labels",
-            "upc (NOT ITF)",
-            "FNSKU (barcode)",
-        ]
-    ],
-    columns=itf_columns,
-)
+# Letter sheet, 3 x 10 labels
+pdf_w = 8.5
+pdf_h = 11
+xmargin = 0.05
+ymargin = 0.5
+x_coords = [
+    round(x, 3)
+    for x in np.arange(xmargin, pdf_w - xmargin, ((pdf_w - xmargin) - xmargin) / 3)
+    + 0.15
+]
+y_coords = [
+    round(y, 3)
+    for y in np.arange(ymargin, pdf_h - ymargin, ((pdf_h - ymargin) - ymargin) / 10)
+    + 0.2
+]
 
 top_area = st.empty()
 bottom_area = st.empty()
@@ -75,22 +75,7 @@ def check_skus(sku_list, dictionary):
     return True
 
 
-def generate_pdf(fnsku_dict, mode="combined"):  # fnskus, titles, qty):
-    # PDF
-    pdf_w = 8.5
-    pdf_h = 11
-    xmargin = 0.05
-    ymargin = 0.5
-    x_coords = [
-        round(x, 3)
-        for x in np.arange(xmargin, pdf_w - xmargin, ((pdf_w - xmargin) - xmargin) / 3)
-        + 0.15
-    ]
-    y_coords = [
-        round(y, 3)
-        for y in np.arange(ymargin, pdf_h - ymargin, ((pdf_h - ymargin) - ymargin) / 10)
-        + 0.2
-    ]
+def generate_pdf(fnsku_dict, mode="combined"):
     pdf = FPDF("P", "in", "Letter")
     if mode == "combined":
         pdf.add_page()
@@ -142,34 +127,15 @@ def generate_pdf(fnsku_dict, mode="combined"):  # fnskus, titles, qty):
                 iy = 0
                 if num_record < number_barcodes - 1 or mode == "combined":
                     pdf.add_page()
-    # pdf.output('barcodes.pdf', 'F')
     return pdf
 
 
-def generate_itf(sku_list, dictionary, layout, qty, leading="00"):
+def generate_itf(sku_list, dictionary, layout, leading="00"):
     if check_skus(sku_list, dictionary):
         pass
     else:
         return None
     if layout == "Letter":
-        pdf_w = 8.5
-        pdf_h = 11
-        xmargin = 0.05
-        ymargin = 0.5
-        x_coords = [
-            round(x, 3)
-            for x in np.arange(
-                xmargin, pdf_w - xmargin, ((pdf_w - xmargin) - xmargin) / 3
-            )
-            + 0.15
-        ]
-        y_coords = [
-            round(y, 3)
-            for y in np.arange(
-                ymargin, pdf_h - ymargin, ((pdf_h - ymargin) - ymargin) / 10
-            )
-            + 0.2
-        ]
         pdf = FPDF("P", "in", "Letter")
         # add a title page
         pdf.add_page()
@@ -177,8 +143,6 @@ def generate_itf(sku_list, dictionary, layout, qty, leading="00"):
         pdf.text(2, pdf_h / 2, "ITF14 CODE LIST")
 
     elif layout == "Zebra":
-        pdf_w = 4
-        pdf_h = 1.25
         xmargin = 0.05
         ymargin = 0.2
         pdf = FPDF("L", "in", (1.25, 4))
@@ -219,7 +183,6 @@ def generate_itf(sku_list, dictionary, layout, qty, leading="00"):
             else:
                 iy = 0
                 pdf.add_page()
-                # pdf.add_page()
                 ix = 0
                 iy = 0
         elif layout == "Zebra":
@@ -234,7 +197,6 @@ def generate_itf(sku_list, dictionary, layout, qty, leading="00"):
                 type="",
                 link="",
             )
-            # ymargin += 0.2
             pdf.add_page()
     return pdf
 
@@ -250,30 +212,16 @@ def remove_images():
 
 
 with col3:
-    # @st.cache_data(show_spinner=False)
-    def download_dictionary(full=False):
-        st.session_state.market = st.radio(
+    if col3.checkbox("Dictionary"):
+        full = col3.checkbox("Include all columns?")
+        market = st.radio(
             "Select marketplace", ["US", "CA", "EU", "UK"], horizontal=True
         )
-        dictionary = gc.pull_dictionary(
-            combine=False, market=st.session_state.market, full=full
-        )
-        output = BytesIO()
-        with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
-            dictionary.to_excel(writer, sheet_name="Dictionary", index=False)
-            ff.format_header(dictionary, writer, "Dictionary")
-        return output.getvalue()
-
-    if col3.checkbox("Dictionary"):
-        st.session_state.all_cols = False
-        if col3.checkbox("Include all columns?"):
-            st.session_state.all_cols = True
-
-        dictionary = download_dictionary(full=st.session_state.all_cols)
+        dictionary = gc.pull_dictionary(combine=False, market=market, full=full)
         col3.download_button(
             "Download dictionary",
-            dictionary,
-            file_name=f"Dictionary_{st.session_state.market}.xlsx",
+            ff.prepare_for_export([dictionary], ["Dictionary"]),
+            file_name=f"Dictionary_{market}.xlsx",
         )
     if col3.button("Clear"):
         remove_images()
@@ -288,12 +236,10 @@ with col2:
         qty_type = 1
         leading = col2.text_input("Leading digits", "00", max_chars=2, placeholder="00")
     elif barcode_type == "FNSKU":
-        layout = "Letter"
         qty_type = col2.radio("Labels per sheet", [1, 30])
-    elif barcode_type == "SKU upload with qty":
-        layout = "Letter"
 
 with col1:
+    sku_list = []
     if barcode_type in ("ITF14", "FNSKU"):
         skus = st.text_area(
             "Input SKUs",
@@ -314,23 +260,17 @@ with col1:
             check_skus(sku_list, dictionary)
             st.session_state.file = dictionary[
                 dictionary["sku"].isin(sku_list)
-            ].reset_index()
-            del st.session_state.file["index"]
+            ].reset_index(drop=True)
 
             if barcode_type != "SKU upload with qty":
                 st.session_state.file["qty"] = qty_type
             else:
                 st.session_state.file = pd.merge(
-                    st.session_state.file, qty_file, how="outer", on="sku"
+                    st.session_state.file, qty_file, how="inner", on="sku", sort=True
                 )
 
             fnsku_dict = st.session_state.file.to_dict(orient="records")
 
-            # fnskus = st.session_state.file['fnsku']
-            # titles = st.session_state.file['short_title']
-            # upcs = st.session_state.file['upc']
-            # skus = st.session_state.file['sku']
-            # qty = [qty_type]*len(sku_list)
             if barcode_type in ("FNSKU", "SKU upload with qty"):
                 st.session_state.pdf = generate_pdf(
                     fnsku_dict,
@@ -342,27 +282,22 @@ with col1:
                 )
                 st.session_state.file_name = "Individual barcodes.pdf"
             elif barcode_type == "ITF14":
-                qty = qty_type
                 st.session_state.pdf = generate_itf(
-                    sku_list, dictionary, layout, qty, leading=leading
+                    sku_list, dictionary, layout, leading=leading
                 )
                 st.session_state.file_name = "ITF14 barcodes.pdf"
 
     if "pdf" in st.session_state and st.session_state["pdf"] is not None:
-        st.session_state.pdf.output("barcodes/barcodes.pdf", "F")
-        with open("barcodes/barcodes.pdf", "rb") as pdf_file:
-            PDFbyte = pdf_file.read()
+        PDFbyte = st.session_state.pdf.output(dest="S").encode("latin1")
         remove_images()
         col2.download_button(
             label="Download PDF", data=PDFbyte, file_name=st.session_state.file_name
         )
 
-        output = BytesIO()
-        with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
-            st.session_state.file.to_excel(writer, sheet_name="SKUs", index=False)
-            ff.format_header(st.session_state.file, writer, "SKUs")
         col2.download_button(
-            label="Download SKU list", data=output.getvalue(), file_name="SKU list.xlsx"
+            label="Download SKU list",
+            data=ff.prepare_for_export([st.session_state.file], ["SKUs"]),
+            file_name="SKU list.xlsx",
         )
 
 
@@ -371,21 +306,11 @@ bottom_area.markdown(
 )
 
 ###### inventory report section
-if st.user.email in (
-    "sergey@mellanni.com",
-    "lina@mellanni.com",
-    "ruslan@mellanni.com",
-    "andreia@mellanni.com",
-    "dariyka@mellanni.com",
-    "karl@mellanni.com",
-    "ahmad@mellanni.com",
-    "gor@mellanni.com",
-    "nomier@mellanni.com",
-    "juan@mellanni.com",
+if any(
+    role in (get_current_user() or {}).get("roles", [])
+    for role in ("admin", "inventory")
 ):
-    # @st.cache_data
     def download_inv_report(inv_date, market):
-        # query = f'''SELECT * FROM `reports.fba_inventory_planning` WHERE DATE(snapshot_date)=DATE("{inv_date}") AND marketplace="{market}"'''
         query = f"""
             SELECT *
             FROM (
@@ -427,7 +352,6 @@ if st.user.email in (
         ).result()
         return [x[0] for x in markets_query] + ["WM", "WM wfs"]
 
-    # @st.cache_data
     def get_max_date(market):
         query = f'SELECT MIN(snapshot_date) as min_date, MAX(snapshot_date) as max_date FROM `reports.fba_inventory_planning` WHERE marketplace="{market}"'
         if "WM" in market:
@@ -435,8 +359,6 @@ if st.user.email in (
                 query = "SELECT MIN(date) as min_date, MAX(date) as max_date FROM `walmart.inventory`"
             elif market == "WM wfs":
                 query = "SELECT MIN(date) as min_date, MAX(date) as max_date FROM `walmart.inventory_wfs`"
-            else:
-                return 0, 0
 
         date_query = client.query(query).result()
         dates = [x for x in date_query]

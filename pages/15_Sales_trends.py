@@ -8,10 +8,9 @@ import pyarrow.parquet as pq
 import streamlit as st
 from common.events import event_dates_list, events
 from dateutil.relativedelta import relativedelta
-from google.cloud import bigquery
-from google.oauth2 import service_account
 
 from login import require_login, require_role
+from modules import gcloud_modules as gc
 from modules.filter_modules import filter_dictionary
 
 
@@ -36,10 +35,6 @@ st.set_page_config(
 
 require_login()
 
-GC_CREDENTIALS = service_account.Credentials.from_service_account_info(
-    st.secrets["gcp_service_account"]
-)
-
 require_role("admin", "sales")
 
 runtime_version = tuple(
@@ -57,7 +52,6 @@ collection_area, size_area, color_area, sku_area = st.columns([2, 1, 1, 2])
     lds_checkbox,
     inv_checkbox,
 ) = st.columns([2, 2, 1, 1, 1, 1])
-date_range_area = st.empty()
 metrics_area = st.container()
 (
     units_metric,
@@ -89,11 +83,6 @@ df_area_container = st.container()
 df_text, df_top_sellers = df_area_container.columns([1, 10])
 
 
-# @st.cache_data(
-#     ttl=3600,
-#     show_spinner="Please wait, pulling sales data from BigQuery...",
-#     max_entries=3,
-# )
 def get_sales_data(
     interval: str = "3 YEAR",
 ) -> tuple[
@@ -245,9 +234,7 @@ def get_sales_data(
 
     forecast_query = "SELECT date, asin, units as forecast_units, dollar as forecast_dollar FROM mellanni-project-da.daily_reports.forecast ORDER BY date, asin"
     try:
-        with bigquery.Client(
-            credentials=GC_CREDENTIALS, project=GC_CREDENTIALS.project_id
-        ) as client:
+        with gc.gcloud_connect() as client:
             sales_job = client.query(sales_query)
             session_job = client.query(sessions_query)
             ads_job = client.query(ads_query)
@@ -257,16 +244,6 @@ def get_sales_data(
             sessions_df = session_job.to_dataframe()
             ads_df = ads_job.to_dataframe()
             forecast_df = forecast_job.to_dataframe()
-
-            # sales_df[["collection", "size", "color"]] = sales_df[
-            #     ["collection", "size", "color"]
-            # ].astype("category")
-            # sessions_df[["collection", "size", "color"]] = sales_df[
-            #     ["collection", "size", "color"]
-            # ].astype("category")
-            # ads_df[["collection", "size", "color"]] = sales_df[
-            #     ["collection", "size", "color"]
-            # ].astype("category")
 
         return sales_df, sessions_df, ads_df, forecast_df
     except Exception as e:
@@ -328,9 +305,6 @@ def load_sales_snapshot(runtime_version=()):
     return SalesTrendsData("temp", events, event_dates_list)
 
 
-# Release copies retained by sessions opened before this optimization.
-for key in ("sales", "sessions", "ads", "forecast"):
-    st.session_state.pop(key, None)
 snapshot = load_sales_snapshot(runtime_version)
 
 if snapshot is not None and not snapshot.frames[0].empty:
@@ -538,7 +512,7 @@ if snapshot is not None and not snapshot.frames[0].empty:
             value=metric_value(total_dollars_this_year, ',.0f', '$'),
             delta=metric_delta(total_dollars_this_year, total_dollars_last_year, yoy_text),
             chart_data=combined["net_sales"],
-            help=f"{metric_text}: {metric_value(total_dollars_last_year, ',.0f', '$')}\nForecast sales: {metric_value(total_dollar_forecast_this_year, ',.0f')}",
+            help=f"{metric_text}: {metric_value(total_dollars_last_year, ',.0f', '$')}\nForecast sales: {metric_value(total_dollar_forecast_this_year, ',.0f', '$')}",
         )
         price_metric.metric(
             label="Average price",
@@ -691,30 +665,18 @@ if snapshot is not None and not snapshot.frames[0].empty:
 
 
 else:
+    if snapshot is None:
+        # Do not keep a failed pull cached: retry on the next rerun.
+        load_sales_snapshot.clear()
     st.warning("No data available.")
 
 
 def clear_data():
-    if "sales" in st.session_state:
-        del st.session_state["sales"]
-    if "sessions" in st.session_state:
-        del st.session_state["sessions"]
-    if "ads" in st.session_state:
-        del st.session_state["ads"]
-    if os.path.exists(sales_tempfile):
-        os.remove(sales_tempfile)
-    if os.path.exists(sessions_tempfile):
-        os.remove(sessions_tempfile)
-    if os.path.exists(ads_tempfile):
-        os.remove(ads_tempfile)
-    if os.path.exists(forecast_tempfile) and wipe_forecast:
-        os.remove(forecast_tempfile)
+    for path in (sales_tempfile, sessions_tempfile, ads_tempfile, forecast_tempfile):
+        if os.path.exists(path):
+            os.remove(path)
     load_sales_snapshot.clear()
 
-
-wipe_forecast = False
-if st.user.email in ("2djohar@gmail.com", "sergey@mellanni.com"):
-    wipe_forecast = st.checkbox("Wipe forecast data cache", value=False)
 
 if st.button(
     "Refresh data",

@@ -5,7 +5,6 @@ from typing import Literal
 
 import pandas as pd
 import streamlit as st
-from numpy import nan
 from sp_api.auth.exceptions import AuthorizationError
 from sp_api.base.exceptions import SellingApiException, SellingApiNotFoundException
 
@@ -41,14 +40,6 @@ full_access_users = (
     "vitalii@mellanni.com",
 )
 
-read_only_users = ("ethan@mellanni.com", "2djohar@gmail.com", "andreia@mellanni.com")
-
-# allowed_users = full_access_users + read_only_users
-
-# if not st.user.email in allowed_users:
-#     st.warning("Only Amazon team has access to this tool.", icon="🔥")
-#     st.stop()
-
 visibility = True if st.user.email in full_access_users else False
 
 image_names = [
@@ -66,36 +57,35 @@ image_names = [
 dictionary = gc.pull_dictionary()
 
 
+def selected_variant():
+    """(product, color, size) when exactly one color and one size are selected, else None."""
+    ss = st.session_state
+    if not all(
+        [
+            "selected_product" in ss,
+            "selected_colors" in ss,
+            "selected_sizes" in ss,
+        ]
+    ):
+        return None
+    if len(ss.selected_colors) != 1 or len(ss.selected_sizes) != 1:
+        return None
+    color, size = ss.selected_colors[0], ss.selected_sizes[0]
+    return (
+        ss.selected_product or "",
+        color if color is not None else "",
+        size if size is not None else "",
+    )
+
+
 with st.expander(
     "Select a product or upload images", expanded=True, icon=":material/image_arrow_up:"
 ):
     product_area, color_area, selector_area, size_area, storage_selector_area = (
         st.columns([6, 6, 2, 6, 2])
     )
-    (
-        img1_input,
-        img2_input,
-        img3_input,
-        img4_input,
-        img5_input,
-        img6_input,
-        img7_input,
-        img8_input,
-        img9_input,
-        swtch_input,
-    ) = st.columns([1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
-    (
-        img1_area,
-        img2_area,
-        img3_area,
-        img4_area,
-        img5_area,
-        img6_area,
-        img7_area,
-        img8_area,
-        img9_area,
-        img_swtch_area,
-    ) = st.columns([1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+    image_positions = st.columns(10)
+    image_areas = st.columns(10)
 
 target: str = storage_selector_area.radio(
     "Select storage",
@@ -107,67 +97,17 @@ target: str = storage_selector_area.radio(
 )
 
 with st.expander("Images on Amazon", expanded=False, icon=":material/image:"):
-    (
-        amz1_area,
-        amz2_area,
-        amz3_area,
-        amz4_area,
-        amz5_area,
-        amz6_area,
-        amz7_area,
-        amz8_area,
-        amz9_area,
-        amz_swtch_area,
-    ) = st.columns([1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+    amz_positions = dict(zip(image_names, st.columns(10)))
     get_images_area, view_amaon_area, sku_asin_area = st.columns([3, 3, 2])
 
-    amz_positions = dict(
-        zip(
-            image_names,
-            [
-                amz1_area,
-                amz2_area,
-                amz3_area,
-                amz4_area,
-                amz5_area,
-                amz6_area,
-                amz7_area,
-                amz8_area,
-                amz9_area,
-                amz_swtch_area,
-            ],
-        )
-    )
     if get_images_area.button(
         "Get ASIN images", icon=":material/refresh:", type="tertiary"
     ):
-        if all(
-            [
-                "selected_product" in st.session_state,
-                "selected_colors" in st.session_state,
-                "selected_sizes" in st.session_state,
-            ]
-        ) and all(
-            [
-                len(st.session_state.selected_colors) == 1,
-                len(st.session_state.selected_sizes) == 1,
-            ]
-        ):
+        variant = selected_variant()
+        if variant:
 
             try:
-                selected_product = st.session_state.selected_product or ""
-                selected_color = (
-                    st.session_state.selected_colors[0]
-                    if st.session_state.selected_colors
-                    and st.session_state.selected_colors[0] is not None
-                    else ""
-                )
-                selected_size = (
-                    st.session_state.selected_sizes[0]
-                    if st.session_state.selected_sizes
-                    and st.session_state.selected_sizes[0] is not None
-                    else ""
-                )
+                selected_product, selected_color, selected_size = variant
                 sku_asin_pairs = dictionary.loc[
                     (dictionary["collection"] == selected_product)
                     & (dictionary["color"] == selected_color)
@@ -411,31 +351,6 @@ if (
         placeholder="--select sizes--",
     )
 
-image_positions = [
-    img1_input,
-    img2_input,
-    img3_input,
-    img4_input,
-    img5_input,
-    img6_input,
-    img7_input,
-    img8_input,
-    img9_input,
-    swtch_input,
-]
-image_areas = [
-    img1_area,
-    img2_area,
-    img3_area,
-    img4_area,
-    img5_area,
-    img6_area,
-    img7_area,
-    img8_area,
-    img9_area,
-    img_swtch_area,
-]
-
 # Upload new images
 if (
     st.session_state.selected_product
@@ -502,6 +417,7 @@ if (
                         )
 
                 progress_bar.progress(1.0, text="All done")
+            list_files_gcs.clear()
 
             if not failed_uploads:
                 button_area.success("All files pushed successfully!")
@@ -538,8 +454,6 @@ def extract_links_for_cloning(flat_file_obj):
         flat_file = flat_file.rename(columns={sku_col: "sku"})
         dictionary_skus = dictionary["sku"].unique().tolist()
 
-        # main_image_col = 'main_image'
-        # flat_file = flat_file.dropna(subset = main_image_col)
         flat_file_skus = flat_file["sku"].unique()
         for ffs in flat_file_skus:
             if ffs not in dictionary_skus:
@@ -583,7 +497,7 @@ if clone_file_button and not clone_file_button.file_id in st.session_state:
     clone_links = []
     for extracted_link in extracted_links:
         for position in image_names:
-            if not extracted_link[position] is nan:
+            if pd.notna(extracted_link[position]):
                 clone_links.append(
                     {
                         "link": extracted_link[position],
@@ -604,8 +518,6 @@ if clone_file_button and not clone_file_button.file_id in st.session_state:
             upload_color = sanitize_products(clone_link["color"])
             upload_size = [sanitize_products(clone_link["size"])]
             upload_position = sanitize_products(clone_link["position"])
-            # result = push_images(clone_link['link'],f'{upload_position}.jpg',upload_product,upload_color,upload_size, clone_link['link'])
-            # print(result)
             clone_futures.append(
                 executor.submit(
                     push_images,
@@ -627,6 +539,7 @@ if clone_file_button and not clone_file_button.file_id in st.session_state:
             if failed_reasons:
                 failed_clones.append({"image": image_name, "reason": failed_reasons})
         progress_bar.progress(1.0, text="All done")
+        list_files_gcs.clear()
 
         if not failed_clones:
             button_area.success(
@@ -659,38 +572,16 @@ def update_image(blob_name: str, blob_generation: str, action) -> None:
         button_area.error(result)
     else:
         button_area.success(result)
-        # st.cache_data.clear()
+        list_files_gcs.clear()
 
 
 def start_push_images_to_amazon(
     action: Literal["replace", "delete"], position=None, image=None
 ):
-    if all(
-        [
-            "selected_product" in st.session_state,
-            "selected_colors" in st.session_state,
-            "selected_sizes" in st.session_state,
-        ]
-    ) and all(
-        [
-            len(st.session_state.selected_colors) == 1,
-            len(st.session_state.selected_sizes) == 1,
-        ]
-    ):
+    variant = selected_variant()
+    if variant:
 
-        selected_product = st.session_state.selected_product or ""
-        selected_color = (
-            st.session_state.selected_colors[0]
-            if st.session_state.selected_colors
-            and st.session_state.selected_colors[0] is not None
-            else ""
-        )
-        selected_size = (
-            st.session_state.selected_sizes[0]
-            if st.session_state.selected_sizes
-            and st.session_state.selected_sizes[0] is not None
-            else ""
-        )
+        selected_product, selected_color, selected_size = variant
         skus = (
             dictionary.loc[
                 (dictionary["collection"] == selected_product)
@@ -710,106 +601,30 @@ def start_push_images_to_amazon(
         button_area.warning("\n\n".join(results), icon=":material/arrow_upward:")
 
 
-(
-    img1_view,
-    img2_view,
-    img3_view,
-    img4_view,
-    img5_view,
-    img6_view,
-    img7_view,
-    img8_view,
-    img9_view,
-    img_swtch_view,
-) = view_area.columns([1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
-img_view_positions = dict(
-    zip(
-        image_names,
-        [
-            img1_view,
-            img2_view,
-            img3_view,
-            img4_view,
-            img5_view,
-            img6_view,
-            img7_view,
-            img8_view,
-            img9_view,
-            img_swtch_view,
-        ],
-    )
+img_view_positions = dict(zip(image_names, view_area.columns(10)))
+cache_button.button(
+    "Clear cache",
+    on_click=lambda: st.cache_data.clear(),
+    disabled=False,
+    icon=":material/clear_all:",
 )
 try:
-    if all(
-        [
-            "selected_product" in st.session_state,
-            "selected_colors" in st.session_state,
-            "selected_sizes" in st.session_state,
-        ]
-    ) and all(
-        [
-            len(st.session_state.selected_colors) == 1,
-            len(st.session_state.selected_sizes) == 1,
-        ]
-    ):
-        selected_product = st.session_state.selected_product or ""
-        selected_color = (
-            st.session_state.selected_colors[0]
-            if st.session_state.selected_colors
-            and st.session_state.selected_colors[0] is not None
-            else ""
-        )
-        selected_size = (
-            st.session_state.selected_sizes[0]
-            if st.session_state.selected_sizes
-            and st.session_state.selected_sizes[0] is not None
-            else ""
-        )
+    variant = selected_variant()
+    if variant:
+        selected_product, selected_color, selected_size = variant
         blobs = list_files_gcs(
             folder=f"{sanitize_products(selected_product)}/{sanitize_products(selected_color)}/{sanitize_products(selected_size)}",
             versions=versions_toggle,
             include_bytes=False,
         )
-        # view_area.write(blobs)
         if blobs:
             image_list = {}
             for image_name in image_names:
-                for blob in blobs:
-                    name, img, img_bytes, updated, generation, position = (
-                        blob["name"],
-                        blob["image"],
-                        blob["image_bytes"],
-                        blob["updated"],
-                        blob["generation"],
-                        blob["position"],
+                versions = [b for b in blobs if image_name in b["position"]]
+                if versions:
+                    image_list[image_name] = sorted(
+                        versions, key=lambda b: int(b["generation"]), reverse=True
                     )
-                    if image_name in blob["position"] and image_name not in image_list:
-                        image_list[image_name] = [
-                            {
-                                "name": name,
-                                "image": img,
-                                "image_bytes": img_bytes,
-                                "updated": updated,
-                                "generation": generation,
-                                "position": position,
-                            }
-                        ]
-                    elif image_name in blob["position"] and image_name in image_list:
-                        image_list[image_name].append(
-                            {
-                                "name": name,
-                                "image": img,
-                                "image_bytes": img_bytes,
-                                "updated": updated,
-                                "generation": generation,
-                                "position": position,
-                            }
-                        )
-            for img in image_list:
-                image_list[img] = sorted(
-                    image_list[img], key=lambda x: int(x["generation"]), reverse=True
-                )
-            # st.write(image_list)
             for image_name in image_names:
                 if image_name in image_list:
                     for ver, object in enumerate(image_list[image_name]):
@@ -897,11 +712,5 @@ try:
                 on_click=start_push_images_to_amazon,
                 args=("replace",),
             )
-    cache_button.button(
-        "Clear cache",
-        on_click=lambda: st.cache_data.clear(),
-        disabled=False,
-        icon=":material/clear_all:",
-    )
 except Exception as e:
     view_area.error(f"Error loading images: {e}")

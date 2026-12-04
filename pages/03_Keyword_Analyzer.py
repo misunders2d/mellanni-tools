@@ -1,17 +1,17 @@
 import streamlit as st
 import pandas as pd
 import pandas_gbq
-from fuzzywuzzy import fuzz
 import os
 import re
 import time
 from typing import Literal
 from modules import gcloud_modules as gc
 from modules import formatting as ff
+from modules.filter_modules import is_similar
 from plotly.subplots import make_subplots
 import plotly.graph_objects as go
 
-from login import require_login
+from login import SUPER_ADMINS, require_login
 
 st.set_page_config(
     page_title="SQP analyzer",
@@ -22,8 +22,6 @@ st.set_page_config(
 
 
 require_login()
-
-user_email = st.user.email
 
 kw_filter_area, slider_area, button_area = st.columns(
     [3, 7, 2], vertical_alignment="center", gap="medium"
@@ -40,30 +38,26 @@ daily_data = kw_tab.checkbox("Show daily kw performance")
 
 ### SQP tab -------------------------------------------------------------------
 
-numeric_cols = (
-    [
-        "Search Query Volume",
-        "Impressions: Total Count",
-        "Clicks: Total Count",
-        "Cart Adds: Total Count",
-        "Purchases: Total Count",
-        "Impressions: Brand Count",
-        "Clicks: Brand Count",
-        "Cart Adds: Brand Count",
-        "Purchases: Brand Count",
-        "ASINs shown",
-    ],
-)
-currency_cols = (
-    [
-        "Clicks: Price (Median)",
-        "Cart Adds: Price (Median)",
-        "Purchases: Price (Median)",
-        "Clicks: Brand Price (Median)",
-        "Cart Adds: Brand Price (Median)",
-        "Purchases: Brand Price (Median)",
-    ],
-)
+numeric_cols = [
+    "Search Query Volume",
+    "Impressions: Total Count",
+    "Clicks: Total Count",
+    "Cart Adds: Total Count",
+    "Purchases: Total Count",
+    "Impressions: Brand Count",
+    "Clicks: Brand Count",
+    "Cart Adds: Brand Count",
+    "Purchases: Brand Count",
+    "ASINs shown",
+]
+currency_cols = [
+    "Clicks: Price (Median)",
+    "Cart Adds: Price (Median)",
+    "Purchases: Price (Median)",
+    "Clicks: Brand Price (Median)",
+    "Cart Adds: Brand Price (Median)",
+    "Purchases: Brand Price (Median)",
+]
 percent_cols = [
     "ASINs glance rate",
     "KW ctr",
@@ -218,33 +212,9 @@ df_columns_config = {
     ),
 }
 
-combined_result_asin: dict = {
-    "Weekly": {str(year): {} for year in range(2020, 2030)},
-    "Monthly": {str(year): {} for year in range(2020, 2030)},
-    "Quarterly": {str(year): {} for year in range(2020, 2030)},
-}
-combined_result_brand: dict = {
-    "Weekly": {str(year): {} for year in range(2020, 2030)},
-    "Monthly": {str(year): {} for year in range(2020, 2030)},
-    "Quarterly": {str(year): {} for year in range(2020, 2030)},
-}
-
-user_folder = ""
-
-
-def session_state_decorator(func):  # obsolete, use st.session_state decorator instead
-    """Decorator save function's output to session state."""
-
-    def wrapper(*args, **kwargs):
-        name = kwargs.pop("name") if "name" in kwargs else "result"
-        st.session_state[name] = func(*args, **kwargs)
-        return func(*args, **kwargs)
-
-    return wrapper
-
 
 @st.cache_resource(show_spinner=False)
-def pull_dates(result=None):
+def pull_dates():
     with gc.gcloud_connect() as client:
         query = """SELECT DISTINCT (week,year) as weekyear, week, year, reporting_date FROM `auxillary_development.sqp_brand_weekly`"""
         result = client.query(query).to_dataframe()
@@ -253,22 +223,6 @@ def pull_dates(result=None):
     return result
 
 
-def is_similar(query, target, threshold):
-    """Check if the query is similar to the target string using fuzzy matching."""
-    words = query.lower().split()
-    targets = target.lower().split()
-
-    if all(
-        [
-            any([fuzz.ratio(search_term, word) >= 70 for word in words])
-            for search_term in targets
-        ]
-    ):
-        return True
-    return False
-
-
-@session_state_decorator
 @st.cache_resource(show_spinner=False)
 def read_bq(
     start_week: str = "2025-01-01", end_week: str = "2026-12-31", *args, **kwargs
@@ -278,8 +232,6 @@ def read_bq(
         query = f'''SELECT * FROM `auxillary_development.sqp_brand_weekly` WHERE reporting_date BETWEEN "{start_week}" AND "{end_week}"'''
         result = client.query(query).to_dataframe()
         result = result.rename(columns=renaming)
-    if "kw_filtered" in st.session_state:
-        del st.session_state["kw_filtered"]
     return result
 
 
@@ -329,10 +281,7 @@ def push_to_bq(file_list):
 
 def check_file(file, scope: Literal["general", "bq"] = "general") -> None:
     """Check if the file is a valid SQP file."""
-    if isinstance(file, str):
-        filename = file_list
-    else:
-        filename = file.name
+    filename = file.name
     if not os.path.splitext(filename)[1] == ".csv":
         st.error(BaseException(f"Files must be csv:\n{filename}"))
         raise BaseException(f"Files must be csv:\n{filename}")
@@ -366,70 +315,6 @@ def process_header_columns(columns: list):  # -> Dict[str, list[str] | int | str
         return {scope: [asin], "timeframe": timeframe, "year": year, "quarter": quarter}
     else:
         return {scope: "not found", "timeframe": "unknown", "year": 0, "quarter": 0}
-
-
-def sort_files(file_list: list) -> None:
-    """ "Sort the files into the combined result dictionaries."""
-    duplicates = []
-    for file in file_list:
-        check_file(file)
-        header = pd.read_csv(file, nrows=1)
-        columns = header.columns.tolist()
-        sqp = process_header_columns(columns)
-        if sqp not in duplicates:  # check for duplicated files just in case
-            duplicates.append(dict(sqp))
-        else:
-            raise BaseException(f"Duplicate file found:\n{file}\n{sqp}")
-
-        if "asin" in sqp:
-            target_dict: dict = combined_result_asin
-            scope = "asin"
-        elif "brand" in sqp:
-            target_dict: dict = combined_result_brand
-            scope = "brand"
-        else:
-            target_dict = {}
-            scope = "unknown"
-
-        sqp["filepath"] = [file]
-        if sqp["timeframe"] == "Weekly":
-            year = sqp["year"]
-            week = sqp["week"]
-            if week in target_dict["Weekly"][year]:
-                target_dict["Weekly"][year][week][scope].extend(sqp[scope])
-                target_dict["Weekly"][year][week]["filepath"].extend(sqp["filepath"])
-            else:
-                target_dict["Weekly"][year][week] = sqp
-        elif sqp["timeframe"] == "Monthly":
-            year = sqp["year"]
-            month = sqp["month"]
-            if month in target_dict["Monthly"][year]:
-                target_dict["Monthly"][year][month][scope].extend(sqp[scope])
-                target_dict["Monthly"][year][month]["filepath"].extend(sqp["filepath"])
-            else:
-                target_dict["Monthly"][year][month] = sqp
-        elif sqp["timeframe"] == "Quarterly":
-            year = sqp["year"]
-            quarter = sqp["quarter"]
-            if quarter in target_dict["Quarterly"][year]:
-                target_dict["Quarterly"][year][quarter][scope].extend(sqp[scope])
-                target_dict["Quarterly"][year][quarter]["filepath"].extend(
-                    sqp["filepath"]
-                )
-            else:
-                target_dict["Quarterly"][year][quarter] = sqp
-    return
-
-
-def filter_dicts(files_dict: dict) -> dict:
-    """Filter the dictionaries to remove empty entries."""
-    clean = {"Weekly": {}, "Monthly": {}, "Quarterly": {}}
-    for timeframe in ("Weekly", "Monthly", "Quarterly"):
-        temp_dict = files_dict[timeframe]
-        for year in temp_dict:
-            if temp_dict[year]:
-                clean[timeframe][year] = temp_dict[year]
-    return {key: value for key, value in clean.items() if value}
 
 
 def refine_file(
@@ -552,81 +437,21 @@ def combine_files(
     return summary
 
 
-def export_sqps(sqp_dict, scope: Literal["asin", "brand"] = "asin"):
-    """Export the SQP data to Excel files."""
-    for timeframe in sqp_dict:
-        with pd.ExcelWriter(
-            os.path.join(user_folder, f"SQP_{scope}_{timeframe}.xlsx"),
-            engine="xlsxwriter",
-        ) as writer:
-            for year in sqp_dict[timeframe]:
-                for period in sqp_dict[timeframe][year]:
-                    reporting_range = period.split("|")[0].strip()
-                    sheet_name = f"{year} - {reporting_range}"
-                    entities = ", ".join(sqp_dict[timeframe][year][period][scope])
-                    dfs = [
-                        pd.read_csv(file, skiprows=1)
-                        for file in sqp_dict[timeframe][year][period]["filepath"]
-                    ]
-                    combined = combine_files(dfs, scope)
-                    summary = refine_file(combined.copy(), scope)
-                    entity_row = pd.DataFrame(
-                        [f"SQP analysis for: {entities}"], columns=["Search Query"]
-                    )
-
-                    summary = pd.concat(
-                        [summary, entity_row], axis=0, ignore_index=True
-                    )
-                    summary.to_excel(writer, sheet_name=sheet_name, index=False)
-                    ff.format_header(summary, writer, sheet_name)
-
-
 #############################################################################gui section#####################################################
 if "search_term" not in st.session_state:
     st.session_state["search_term"] = None
 
 
-@st.fragment
 def create_bytes_df(dfs, sheet_names, **kwargs):
-    df_bytes = ff.prepare_for_export(
+    return ff.prepare_for_export(
         dfs,
         sheet_names,
-        numeric_cols=[
-            "Search Query Volume",
-            "Impressions: Total Count",
-            "Clicks: Total Count",
-            "Cart Adds: Total Count",
-            "Purchases: Total Count",
-            "Impressions: Brand Count",
-            "Clicks: Brand Count",
-            "Cart Adds: Brand Count",
-            "Purchases: Brand Count",
-            "ASINs shown",
-        ],
-        currency_cols=[
-            "Clicks: Price (Median)",
-            "Cart Adds: Price (Median)",
-            "Purchases: Price (Median)",
-            "Clicks: Brand Price (Median)",
-            "Cart Adds: Brand Price (Median)",
-            "Purchases: Brand Price (Median)",
-        ],
-        percent_cols=[
-            "ASINs glance rate",
-            "KW ctr",
-            "ASIN ctr",
-            "KW ATC %",
-            "ASINs ATC %",
-            "KW ATC conversion",
-            "ASINs ATC conversion",
-            "KW conversion",
-            "ASINs conversion",
-        ],
+        numeric_cols=numeric_cols,
+        currency_cols=currency_cols,
+        percent_cols=percent_cols,
     )
-    return df_bytes
 
 
-@st.fragment
 def filter_df(search_term, threshold=70):
     bq = (
         st.session_state["bq_data"].copy()
@@ -649,7 +474,6 @@ def filter_df(search_term, threshold=70):
     st.session_state["kw_filtered"] = kw.copy()
 
 
-@st.fragment
 def create_figure(
     df,
     title="Search Query Volume and KW Conversion Over Time",
@@ -697,7 +521,6 @@ def create_figure(
     return fig
 
 
-controls_area = sqp_tab.container()
 plots_area_top = sqp_tab.empty()
 plots_area_bottom = sqp_tab.empty()
 plot1, plot2 = plots_area_top.columns([1, 1], gap="small")
@@ -718,15 +541,10 @@ selected_dates = slider_area.select_slider(
     key="date_range",
 )
 if selected_dates:
-    if button_area.button(
-        "Pull SQP data",
-        key="pull_sqp_data",
-        on_click=read_bq,
-        args=(selected_dates[0], selected_dates[1]),
-        kwargs=({"name": "bq_data"}),
-        disabled=False,
-    ):
+    if button_area.button("Pull SQP data", key="pull_sqp_data"):
+        st.session_state["bq_data"] = read_bq(selected_dates[0], selected_dates[1])
         st.session_state["filtered_bq"] = st.session_state["bq_data"].copy()
+        st.session_state.pop("kw_filtered", None)
 
     def update_search_term():
         st.session_state["search_term"] = st.session_state["keyword_input"]
@@ -819,24 +637,24 @@ if selected_dates:
                     ),
                 )
 
-if user_email == "sergey@mellanni.com":
+if st.user.email in SUPER_ADMINS:
     if sqp_tab.button("Push SQP data to BigQuery"):
-        file_upload = st.file_uploader(
+        st.file_uploader(
             label="Upload SQP files",
             type=["csv"],
             accept_multiple_files=True,
             key="sqp_files",
         )
-        st.cache_resource.clear()
     if "sqp_files" in st.session_state and len(st.session_state["sqp_files"]) > 0:
         file_list = st.session_state["sqp_files"]
         with st.spinner("Processing files...", show_time=True):
             push_to_bq(file_list)
+            pull_dates.clear()
+            read_bq.clear()
             st.success("Files processed and pushed to BigQuery successfully!")
 
 
 ########## Keywords tab ------------------------------------------------------------
-# kw_tab.write('This tab is under development, please check back later.')
 
 kw_columns_config = {
     "Reporting Date": st.column_config.DateColumn(
@@ -875,11 +693,9 @@ def pull_keywords_from_bq(list_of_dates, daily=False) -> pd.DataFrame:
         WHERE DATE(k.date) IN ("{dates_str}")
         """
         result = client.query(query).to_dataframe()
-        # print(len(result))
         result = (
             result.groupby(["date", "ASIN", "search_term"]).agg("min").reset_index()
         )
-        # print(len(result))
         return result
 
 
@@ -930,9 +746,7 @@ if selected_dates and "bq_data" in st.session_state:
     )
     kw_baseline["prod"] = kw_baseline["Position"] * kw_baseline["purchases_total_count"]
 
-    kw_daily = kw_baseline.copy()
-    kw_daily["Position"] = kw_daily["prod"] / kw_daily["purchases_total_count"]
-    del kw_daily["prod"]
+    kw_daily = kw_baseline.drop(columns="prod")
     kw_daily = kw_daily.sort_values(
         ["Reporting Date", "purchases_total_count"], ascending=False
     )
@@ -998,7 +812,7 @@ if selected_dates and "bq_data" in st.session_state:
                 on_click=lambda: st.session_state.update({"export_kw_data": False}),
             )
     if daily_data:
-        st.cache_resource.clear()
+        pull_keywords_from_bq.clear()
         daily_kws = pull_keywords_from_bq(list_of_dates=selected_dates, daily=True)
         daily_kws = daily_kws.sort_values(
             ["date", "collection", "search_term"], ascending=[False, True, True]
@@ -1050,7 +864,7 @@ def _dd_records(payload):
     return []
 
 
-def _dd_show(payload, *, key_hint: str = ""):
+def _dd_show(payload):
     records = _dd_records(payload)
     if records:
         try:
@@ -1132,26 +946,20 @@ with datadive_tab:
                         _dd_show(niches_payload)
 
                     if niche_id:
-                        with detail_tabs[1]:
-                            try:
-                                _dd_show(dd.get_niche_keywords(niche_id))
-                            except Exception as e:
-                                st.error(f"Failed: {e}")
-                        with detail_tabs[2]:
-                            try:
-                                _dd_show(dd.get_niche_competitors(niche_id))
-                            except Exception as e:
-                                st.error(f"Failed: {e}")
-                        with detail_tabs[3]:
-                            try:
-                                _dd_show(dd.get_niche_roots(niche_id))
-                            except Exception as e:
-                                st.error(f"Failed: {e}")
-                        with detail_tabs[4]:
-                            try:
-                                _dd_show(dd.get_niche_ranking_juices(niche_id))
-                            except Exception as e:
-                                st.error(f"Failed: {e}")
+                        for tab, fetch in zip(
+                            detail_tabs[1:5],
+                            (
+                                dd.get_niche_keywords,
+                                dd.get_niche_competitors,
+                                dd.get_niche_roots,
+                                dd.get_niche_ranking_juices,
+                            ),
+                        ):
+                            with tab:
+                                try:
+                                    _dd_show(fetch(niche_id))
+                                except Exception as e:
+                                    st.error(f"Failed: {e}")
                         with detail_tabs[5]:
                             ai_prompt = st.selectbox(
                                 "Prompt", options=DD_AI_PROMPTS, key="dd_ai_prompt"
