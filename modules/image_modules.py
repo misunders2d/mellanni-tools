@@ -159,41 +159,38 @@ def list_files_gcs(
     """Lists files in a GCS bucket and returns their metadata."""
     bucket_name = BUCKET_NAME
     result = []
-    try:
-        prefix = folder
-        if prefix and not prefix.endswith("/"):
-            prefix = f"{prefix}/"
+    prefix = folder
+    if prefix and not prefix.endswith("/"):
+        prefix = f"{prefix}/"
 
-        credentials = service_account.Credentials.from_service_account_info(
-            st.secrets["gcp_service_account"]
-        )
-        storage_client = storage.Client(
-            credentials=credentials, project=credentials.project_id
-        )
-        blobs = storage_client.list_blobs(bucket_name, prefix=prefix, versions=versions)
+    credentials = service_account.Credentials.from_service_account_info(
+        st.secrets["gcp_service_account"]
+    )
+    storage_client = storage.Client(
+        credentials=credentials, project=credentials.project_id
+    )
+    blobs = storage_client.list_blobs(bucket_name, prefix=prefix, versions=versions)
 
-        for blob in blobs:
-            public_url = blob.public_url
-            version_url = (
-                f"{public_url}?generation={blob.generation}" if versions else public_url
-            )
-            product, color, size, position = blob.name.split("/")
-            result.append(
-                {
-                    "name": blob.name,
-                    "image": version_url,
-                    "image_bytes": blob.download_as_bytes() if include_bytes else None,
-                    "product": product,
-                    "color": color,
-                    "size": size,
-                    "position": position.split(".")[0],
-                    "generation": blob.generation,
-                    "updated": blob.updated,
-                }
-            )
-        return result
-    except Exception as e:
-        return [{"ERROR": e}]
+    for blob in blobs:
+        public_url = blob.public_url
+        version_url = (
+            f"{public_url}?generation={blob.generation}" if versions else public_url
+        )
+        product, color, size, position = blob.name.split("/")
+        result.append(
+            {
+                "name": blob.name,
+                "image": version_url,
+                "image_bytes": blob.download_as_bytes() if include_bytes else None,
+                "product": product,
+                "color": color,
+                "size": size,
+                "position": position.split(".")[0],
+                "generation": blob.generation,
+                "updated": blob.updated,
+            }
+        )
+    return result
 
 
 def update_version_gcs(

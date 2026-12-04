@@ -117,6 +117,8 @@ def calculate_inventory_isr(
         .reset_index()
         .rename(columns={"in_stock_rate": "ISR_short"})
     )
+    if short_isr.empty:  # no inventory rows in the last 14 days
+        return long_isr.assign(ISR_short=0.0)
     return pd.merge(long_isr, short_isr, on=col_to_use, how="outer", validate="1:1").fillna(0)
 
 
@@ -511,6 +513,8 @@ def build_restock_summary(
 
     summary = pd.merge(smart_sales, current_inventory, on="asin", how="left", validate="1:1")
     summary = pd.merge(summary, meta, on="asin", how="left", validate="1:1")
+    text_cols = ["collection", "sub_collection", "size", "color", "short_title", "skus"]
+    summary[text_cols] = summary[text_cols].fillna("")
 
     rename_map = {
         "avg units": "avg_units",
@@ -524,7 +528,7 @@ def build_restock_summary(
     }
     summary = summary.rename(columns=rename_map)
 
-    for col in ["available", "fba_inventory", "inbound_shipped", "total_inventory", "avg_units", "avg_dollars"]:
+    for col in ["available", "fba_inventory", "inbound_shipped", "total_inventory", "avg_units", "avg_dollars", "sku_count"]:
         summary[col] = pd.to_numeric(summary.get(col, 0), errors="coerce").fillna(0)
 
     # Projection/stockout use Total FBA. For SP-API current snapshots this is

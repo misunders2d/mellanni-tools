@@ -10,6 +10,7 @@ fake_streamlit = types.SimpleNamespace(
         "gcp_service_account": {},
     }
 )
+real_streamlit = sys.modules.get("streamlit")
 sys.modules["streamlit"] = fake_streamlit
 
 import google.oauth2.service_account as service_account  # noqa: E402
@@ -19,6 +20,12 @@ service_account.Credentials = types.SimpleNamespace(
 )
 
 from modules import sc_modules as sc  # noqa: E402
+
+# Only sc_modules needs the fake; restore the real package for other test files.
+if real_streamlit is None:
+    del sys.modules["streamlit"]
+else:
+    sys.modules["streamlit"] = real_streamlit
 
 
 class FakeListing:

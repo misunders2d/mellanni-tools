@@ -13,7 +13,7 @@ load_dotenv()
 KEEPA_KEY = st.secrets["KEEPA_KEY"] or os.getenv("KEEPA_KEY", "")
 
 
-ASIN_RE = re.compile(r"\b(?:B0[A-Z0-9]{8}|\d{9}[\dX])\b")
+ASIN_RE = re.compile(r"\bB0[A-Z0-9]{8}\b")
 
 
 def extract_asins(text: str) -> list[str]:
@@ -91,7 +91,7 @@ class KeepaProduct:
         self.get_last_days(days=days)
         if not self.exists:
             return f"{self.asin} does not exist or there is no Keepa data for it"
-        return f"{self.asin}: {self.brand}\n{self.title}\nLatest {days} days sales: {self.min_sales:,.0f} - {self.max_sales:,.0f} units ({self.avg_sales:,.0f} average)\nAverage price last {days} days: \$ {self.avg_price:.2f}, total sales: \$ {(self.avg_sales*self.avg_price):,.0f}"
+        return f"{self.asin}: {self.brand}\n{self.title}\nLatest {days} days sales: {self.min_sales:,.0f} - {self.max_sales:,.0f} units ({self.avg_sales:,.0f} average)\nAverage price last {days} days: \\$ {self.avg_price:.2f}, total sales: \\$ {(self.avg_sales*self.avg_price):,.0f}"
 
     def _format_numbers(self, df):
         if "full price" in df.columns:
