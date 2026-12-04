@@ -34,12 +34,28 @@ def list_projects():
     return table_list
 
 
-# @st.cache_data(ttl=3600)
+def query_df(query: str, job_config=None) -> pd.DataFrame:
+    """Run one BigQuery query and return the result as a DataFrame."""
+    with gcloud_connect() as client:
+        return client.query(query, job_config=job_config).to_dataframe()
+
+
 def pull_dictionary(
     combine: bool = False, market: str = "US", full: bool = False, cols=None
 ) -> pd.DataFrame:
-    if "dictionary" in st.session_state:
-        return st.session_state.dictionary.copy()
+    """Dictionary cached per session. The default call (US, short columns) is the
+    shared `st.session_state.dictionary`; other argument sets get their own key."""
+    default = not combine and market == "US" and not full
+    key = "dictionary" if default else f"dictionary_{market}_{combine}_{full}_{cols}"
+    if key not in st.session_state:
+        st.session_state[key] = query_dictionary(combine, market, full, cols)
+    return st.session_state[key].copy()
+
+
+def query_dictionary(
+    combine: bool = False, market: str = "US", full: bool = False, cols=None
+) -> pd.DataFrame:
+    """Dictionary straight from BigQuery, no session state (safe inside st.cache_data)."""
     if not full:
         columns = "sku,asin,fnsku,upc,collection,sub_collection,size,color,short_title"
     elif not cols:
@@ -84,7 +100,6 @@ def pull_dictionary(
     dictionary["sub_collection"] = dictionary.loc[:, "sub_collection"].str.replace(
         "1800", "Iconic"
     )
-    st.session_state.dictionary = dictionary.copy()
     return dictionary
 
 

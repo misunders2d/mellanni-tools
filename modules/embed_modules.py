@@ -111,6 +111,6 @@ def measure_label_relevance(
         raise BaseException("Could not retrieve embeddings table")
     for label in labels_df[labels_col].values.tolist():
         print(f'Matching "{label}" to dataset')
-        label_emb = labels.loc[labels[labels_col] == label]["emb"].values[0]
+        label_emb = labels_df.loc[labels_df[labels_col] == label]["emb"].values[0]
         df[label] = df[emb_col].map(lambda x: cosine_similarity(x, label_emb))
     return df

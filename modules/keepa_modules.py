@@ -1,4 +1,5 @@
 import os
+import re
 import time
 
 import keepa
@@ -10,6 +11,14 @@ from numpy import nan
 load_dotenv()
 
 KEEPA_KEY = st.secrets["KEEPA_KEY"] or os.getenv("KEEPA_KEY", "")
+
+
+ASIN_RE = re.compile(r"\b(?:B0[A-Z0-9]{8}|\d{9}[\dX])\b")
+
+
+def extract_asins(text: str) -> list[str]:
+    """Unique ASINs, in order, from free text or Amazon links."""
+    return list(dict.fromkeys(ASIN_RE.findall(text.upper())))
 
 
 class KeepaProduct:
@@ -433,7 +442,7 @@ def get_products(asins: list, domain="US", update=None):
         products = api.query(asins, domain=domain, update=update)
         return products
     except Exception as e:
-        return f"Error: {e}"
+        return f"Error: {type(e).__name__}"
 
 
 def get_tokens(api_key=KEEPA_KEY):
@@ -442,7 +451,7 @@ def get_tokens(api_key=KEEPA_KEY):
         api.update_status()
         return api.tokens_left
     except Exception as e:
-        return f"Error: {e}"
+        return f"Error: {type(e).__name__}"
 
 
 def get_product_details(asins: list[str]):

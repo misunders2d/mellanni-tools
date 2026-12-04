@@ -71,7 +71,7 @@ def login_screen():
     st.button(
         "Log in with Google",
         on_click=st.login,
-        use_container_width=True,
+        width="stretch",
         type="primary",
     )
 

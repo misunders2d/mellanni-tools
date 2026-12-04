@@ -28,9 +28,11 @@ def filter_dictionary(
     color_target=None,
     clear_btn_target=None,
     disabled: bool = False,
+    dictionary: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """
-    Filters the dictionary based on selected collection, size or color
+    Filters the dictionary based on selected collection, size or color.
+    Uses the shared session dictionary unless `dictionary` is passed.
     """
     coll_target = coll_target if coll_target else st
     size_target = size_target if size_target else st
@@ -40,9 +42,11 @@ def filter_dictionary(
         for key in ["sel_col", "sel_size", "sel_color"]:
             st.session_state[key] = []
 
-    if "dictionary" not in st.session_state:
-        st.session_state.dictionary = gc.pull_dictionary()
-    df = st.session_state.dictionary.copy()
+    if dictionary is None:
+        if "dictionary" not in st.session_state:
+            st.session_state.dictionary = gc.pull_dictionary()
+        dictionary = st.session_state.dictionary
+    df = dictionary.copy()
     # Initialize session state keys if they don't exist
     for key in ["sel_col", "sel_size", "sel_color"]:
         if key not in st.session_state:
@@ -123,3 +127,11 @@ def filter_dictionary(
 def filter_column(df: pd.DataFrame, col: str, target: str):
     df_filtered = df[df[col].apply(lambda x: is_similar(x, target))]
     return df_filtered
+
+
+def selected_asins(dictionary: pd.DataFrame) -> tuple[str, ...]:
+    """Sorted unique non-empty ASINs of a (filtered) dictionary."""
+    if dictionary.empty or "asin" not in dictionary.columns:
+        return ()
+    asins = dictionary["asin"].dropna().astype(str).str.strip()
+    return tuple(sorted(set(asins[asins != ""])))
