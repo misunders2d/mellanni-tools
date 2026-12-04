@@ -5,6 +5,7 @@ import importlib
 import os
 import sqlite3
 import sys
+import time
 import types
 from datetime import date
 from pathlib import Path
@@ -19,7 +20,7 @@ from modules.sales_trends import SalesTrendsData, metric_delta, metric_value, sa
 PAGE = Path(__file__).resolve().parents[1] / "pages" / "15_Sales_trends.py"
 
 
-def write_cache(path, frame, version=b"2", generation=b"test"):
+def write_cache(path, frame, version=b"3", generation=b"test"):
     table = pa.Table.from_pandas(frame, preserve_index=False)
     if version is not None:
         metadata = {
@@ -34,10 +35,10 @@ def page_cache_functions(paths, fresh_data):
     tree = ast.parse(PAGE.read_text())
     functions = [
         node for node in tree.body if isinstance(node, ast.FunctionDef)
-        and node.name in ("load_sales_snapshot", "clear_data")
+        and node.name in ("_snapshot_files_ok", "_write_snapshot", "load_sales_snapshot", "clear_data")
     ]
     namespace = {
-        "os": os, "pa": pa, "pq": pq, "st": st, "SalesTrendsData": SalesTrendsData,
+        "os": os, "pa": pa, "pq": pq, "st": st, "time": time, "SalesTrendsData": SalesTrendsData,
         "events": {}, "event_dates_list": [], "get_sales_data": fresh_data,
         **paths,
     }
@@ -415,7 +416,7 @@ def test_page_shares_snapshot_until_explicit_refresh(tmp_path, monkeypatch):
         assert load() is original
         assert not refreshes
         namespace["clear_data"]()
-        assert not any(Path(path).exists() for path in paths.values())
+        assert all(Path(path).exists() for path in paths.values())
         refreshed = load()
         assert refreshed is not original
         assert load() is refreshed
@@ -457,7 +458,52 @@ def test_page_rebuilds_incompatible_or_corrupt_cache(tmp_path, monkeypatch, cach
         assert refreshes == [True]
         assert not list(cache.glob("*.tmp"))
         for path in paths.values():
-            assert pq.read_schema(path).metadata[b"sales_trends_version"] == b"2"
+            assert pq.read_schema(path).metadata[b"sales_trends_version"] == b"3"
+    finally:
+        load.clear()
+
+
+def cached_page(tmp_path, monkeypatch, fresh_data, age_hours=0):
+    monkeypatch.chdir(tmp_path)
+    cache = tmp_path / "temp"
+    cache.mkdir()
+    paths = {}
+    for name, frame in zip(("sales", "sessions", "ads", "forecast"), frames([{"date": "2026-02-01"}])):
+        paths[f"{name}_tempfile"] = str(cache / f"{name}.parquet")
+        write_cache(paths[f"{name}_tempfile"], frame)
+        stamp = time.time() - age_hours * 3600
+        os.utime(paths[f"{name}_tempfile"], (stamp, stamp))
+    return paths, page_cache_functions(paths, fresh_data)
+
+
+@pytest.mark.parametrize("pull", ["ok", "failed", "empty"])
+def test_page_repulls_stale_snapshot_and_keeps_old_data_when_pull_fails(tmp_path, monkeypatch, pull):
+    def fresh_data():
+        if pull == "failed":
+            return (None, None, None, None)
+        if pull == "empty":
+            return tuple(frame.iloc[0:0] for frame in frames([{"date": "2026-02-01"}]))
+        return frames([{"date": "2026-02-01", "units": 20}])
+
+    paths, namespace = cached_page(tmp_path, monkeypatch, fresh_data, age_hours=4)
+    load = namespace["load_sales_snapshot"]
+    load.clear()
+    try:
+        snapshot = load()
+        assert snapshot.frames[0]["units"].sum() == (20 if pull == "ok" else 10)
+    finally:
+        load.clear()
+
+
+def test_failed_refresh_keeps_current_snapshot(tmp_path, monkeypatch):
+    paths, namespace = cached_page(tmp_path, monkeypatch, lambda: (None, None, None, None))
+    load = namespace["load_sales_snapshot"]
+    load.clear()
+    try:
+        original = load()
+        namespace["clear_data"]()
+        assert all(Path(path).exists() for path in paths.values())
+        assert load() is original
     finally:
         load.clear()
 
@@ -545,8 +591,26 @@ def test_page_keeps_valid_ratios_and_growth_percentages():
     assert cards["Total units sold"]["delta"] == "100.0% vs period"
     assert cards["Average price"]["value"] == "$10.00"
     assert cards["Conversion %"]["value"] == "20.0%"
-    assert cards["Avg CPC"]["value"] == "$0.50"
-    assert cards["Avg ACoS"]["value"] == "10.0%"
+    assert cards["SP CPC"]["value"] == "$0.50"
+    assert cards["SP ACoS"]["value"] == "10.0%"
+
+
+def test_page_conversion_and_sessions_skip_days_without_sessions():
+    # Sessions lag orders: Feb 2 has units but no sessions yet.
+    cards = page_metrics(run(
+        frames(
+            [
+                {"date": "2026-01-01", "units": 10},
+                {"date": "2026-01-02", "units": 10},
+                {"date": "2026-02-01", "units": 10},
+                {"date": "2026-02-02", "units": 30},
+            ],
+            [("2026-01-01", "A", 100), ("2026-01-02", "A", 100), ("2026-02-01", "A", 100)],
+        ),
+    ))
+    assert cards["Conversion %"]["value"] == "10.0%"
+    assert cards["Conversion %"]["delta"] == "0.0% vs period"
+    assert cards["Total sessions"]["delta"] == "0.0% vs period"
 
 
 def test_ads_query_keeps_halo_revenue_with_advertised_asin():
@@ -561,17 +625,20 @@ def test_ads_query_keeps_halo_revenue_with_advertised_asin():
     with sqlite3.connect(":memory:") as connection:
         connection.row_factory = sqlite3.Row
         connection.executescript("""
-            CREATE TABLE advertised(date TEXT, advertisedAsin TEXT, country_code TEXT,
+            CREATE TABLE advertised(date TEXT, adId TEXT, advertisedAsin TEXT, country_code TEXT,
                 spend REAL, impressions INTEGER, clicks INTEGER, unitsSoldClicks14d INTEGER,
                 sales14d REAL, unitsSoldSameSku14d INTEGER, attributedSalesSameSku14d REAL);
-            INSERT INTO advertised VALUES ('2026-02-01', 'A', 'us', 10, 100, 10, 1, 100, 0, 0);
-            INSERT INTO advertised VALUES ('2026-02-01', 'B', 'us', 0, 0, 0, 0, 0, 0, 0);
-            INSERT INTO advertised VALUES ('2026-02-01', 'A', 'ca', 99, 999, 99, 99, 999, 99, 999);
+            INSERT INTO advertised VALUES ('2026-02-01', 'a1', 'A', 'us', 10, 100, 10, 1, 100, 0, 0);
+            INSERT INTO advertised VALUES ('2026-02-01', 'a1', 'A', 'us', 10, 100, 10, 1, 100, 0, 0);
+            INSERT INTO advertised VALUES ('2026-02-01', 'a2', 'A', 'us', 5, 50, 5, 2, 30, 0, 0);
+            INSERT INTO advertised VALUES ('2026-02-01', 'b1', 'B', 'us', 0, 0, 0, 0, 0, 0, 0);
+            INSERT INTO advertised VALUES ('2026-02-01', 'c1', 'A', 'ca', 99, 999, 99, 99, 999, 99, 999);
         """)
         rows = {row["asin"]: dict(row) for row in connection.execute(query)}
-    assert rows["A"]["total_sales"] == 100
-    assert rows["A"]["total_units"] == 1
-    assert rows["A"]["ad_spend"] == 10
+    # A duplicated load of ad a1 counts once; a second ad for the same ASIN adds.
+    assert rows["A"]["total_sales"] == 130
+    assert rows["A"]["total_units"] == 3
+    assert rows["A"]["ad_spend"] == 15
     assert rows["B"]["total_sales"] == 0
 
 
@@ -685,6 +752,8 @@ def test_full_page_starts_after_update_with_old_module_in_memory(
         app.date_input[0].set_value(date(2026, 2, 1)).run()
         comparison_toggle = next(box for box in app.checkbox if box.label == "Show comparison on chart")
         comparison_toggle.set_value(True).run()
+        # Default "last year" matches weekdays; the fixture expects same calendar date.
+        app.radio(key="sales_trends_yoy_align").set_value("Same date").run()
         assert not app.exception, [error.message for error in app.exception]
         comparison = next(series for series in chart_options[-1]["series"]
                           if series["name"] == "Comparison units")

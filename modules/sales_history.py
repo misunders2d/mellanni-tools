@@ -155,20 +155,13 @@ def _filtered_sales(
     coverage,
     demand_lookup,
 ):
-    match periods:
-        case "custom":
-            prev_start, prev_end = previous
-
-        case "last week":
-            prev_start = date_range[0] - relativedelta(weeks=1)
-            prev_end = date_range[1] - relativedelta(weeks=1)
-
-        case p if p in events:
-            prev_start, prev_end = previous
-
-        case _:
-            prev_start = date_range[0] - relativedelta(years=1)
-            prev_end = date_range[1] - relativedelta(years=1)
+    # The page passes the comparison window (custom, event, or last year by
+    # same weekday or same date); query() defaults it to the same date last year.
+    if periods == "last week":
+        prev_start = date_range[0] - relativedelta(weeks=1)
+        prev_end = date_range[1] - relativedelta(weeks=1)
+    else:
+        prev_start, prev_end = previous
 
     inv_column = "available" if available_inv else "inventory_supply_at_fba"
     history_start = min(prev_start, date_range[0]) - relativedelta(days=60)

@@ -86,7 +86,21 @@ def test_fractional_averages_and_stockout_scale(monkeypatch):
     average = next(series for series in captured["series"] if series["name"] == "30-day avg")
     assert average["data"] == [0.4, 1.4]
     assert captured["yAxis"][3]["min"] == 0
-    assert captured["yAxis"][3]["max"] == 100
+    assert captured["yAxis"][3]["max"] == 5  # no stockout: smallest 0-5% scale
+
+
+def test_stockout_axis_fits_data_and_units_axis_ignores_forecast_spikes(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(sales_charts, "st_echarts", lambda options, **_: captured.update(options))
+    sales = _sales_df()
+    sales["stockout"] = [0.03, 0.12]
+    sales["forecast_units"] = [500, 900]
+    sales_charts.render_sales_chart(sales, _ads_df())
+    stockout = next(series for series in captured["series"] if series["name"] == "Stockout")
+    assert stockout["data"] == [3.0, 12.0]
+    assert captured["yAxis"][3]["max"] == 15
+    # Actual units peak at 20; forecast spikes on observed days don't set the scale.
+    assert captured["yAxis"][0]["max"] == 23
 
 
 @pytest.mark.parametrize("notes", [

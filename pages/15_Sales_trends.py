@@ -1,6 +1,7 @@
 import importlib
 import os
 import re
+import time
 
 import pandas as pd
 import pyarrow as pa
@@ -67,7 +68,9 @@ plot_area = st.container()
 ad_metrics_area1 = st.container()
 ad_metrics_area2 = st.container()
 ad_metrics_area2.caption(
-    "Sponsored Products · 14-day click attribution · filtered by advertised ASIN."
+    "Sponsored Products only: Sponsored Brands/Display can't be split by product (see Sales hourly). "
+    "14-day click attribution, so the latest ~2 weeks of ad sales are still growing. "
+    "Ad sales include other products bought after the click."
 )
 (
     ad_units_metric,
@@ -201,6 +204,8 @@ def get_sales_data(
             FROM sales_with_inventory s
             LEFT JOIN deduped_asin_dict d
             ON s.asin = d.asin
+            -- all_orders loads nightly: today's partial day would read as a sales drop.
+            WHERE s.date < CURRENT_DATE("America/Los_Angeles")
             ORDER BY s.date ASC, s.units DESC
             """
 
@@ -218,16 +223,29 @@ def get_sales_data(
 
     ads_query = f"""
             SELECT
-                DATE(date) AS date,
-                advertisedAsin AS asin,
+                date,
+                asin,
                 SUM(spend) AS ad_spend,
                 SUM(impressions) AS impressions,
                 SUM(clicks) AS clicks,
-                SUM(unitsSoldClicks14d) AS total_units,
-                SUM(sales14d) AS total_sales
-            FROM mellanni-project-da.reports.AdvertisedProduct
-            WHERE DATE(date) >= DATE_SUB(CURRENT_DATE("America/Los_Angeles"), INTERVAL {interval})
-                AND LOWER(country_code) = 'us'
+                SUM(units) AS total_units,
+                SUM(sales) AS total_sales
+            FROM (
+                -- Some days are loaded twice in AdvertisedProduct: one row per ad per day.
+                SELECT
+                    DATE(date) AS date,
+                    adId,
+                    MAX(advertisedAsin) AS asin,
+                    MAX(spend) AS spend,
+                    MAX(impressions) AS impressions,
+                    MAX(clicks) AS clicks,
+                    MAX(unitsSoldClicks14d) AS units,
+                    MAX(sales14d) AS sales
+                FROM mellanni-project-da.reports.AdvertisedProduct
+                WHERE DATE(date) >= DATE_SUB(CURRENT_DATE("America/Los_Angeles"), INTERVAL {interval})
+                    AND LOWER(country_code) = 'us'
+                GROUP BY 1, 2
+            ) AS ads
             GROUP BY date, asin
             ORDER BY date ASC, asin
     """
@@ -259,49 +277,68 @@ def _top_n_sellers(asin_sales: pd.DataFrame, num_top_sellers: int) -> pd.DataFra
     return asin_sales
 
 
-@st.cache_resource(max_entries=1, show_spinner="Preparing sales history...")
+def _snapshot_files_ok():
+    """True when all four Parquet files exist and belong to one compatible pull."""
+    paths = (sales_tempfile, sessions_tempfile, ads_tempfile, forecast_tempfile)
+    required = {"change_notes", "has_sales_row", "has_inventory_row"}
+    if not all(os.path.exists(path) for path in paths):
+        return False
+    try:
+        # Version every file so old attribution cannot silently reuse
+        # incompatible source data.
+        schemas = [pq.read_schema(path) for path in paths]
+    except (OSError, pa.ArrowInvalid):
+        return False
+    generation = (schemas[0].metadata or {}).get(b"sales_trends_generation")
+    return (
+        generation is not None
+        and required.issubset(schemas[0].names)
+        and all(
+            (schema.metadata or {}).get(b"sales_trends_version") == b"3"
+            and (schema.metadata or {}).get(b"sales_trends_generation") == generation
+            for schema in schemas
+        )
+    )
+
+
+def _write_snapshot():
+    """Pull fresh data and replace the Parquet files. Old files stay on failure."""
+    paths = (sales_tempfile, sessions_tempfile, ads_tempfile, forecast_tempfile)
+    fresh = get_sales_data()
+    if any(frame is None for frame in fresh):
+        return False
+    if fresh[0].empty:
+        st.error("BigQuery returned no sales rows. Keeping the previous data.")
+        return False
+    generation = os.urandom(16)
+    for frame, path in zip(fresh, paths):
+        table = pa.Table.from_pandas(frame, preserve_index=False)
+        metadata = {
+            **(table.schema.metadata or {}), b"sales_trends_version": b"3",
+            b"sales_trends_generation": generation,
+        }
+        temporary = f"{path}.{generation.hex()}.tmp"
+        try:
+            pq.write_table(table.replace_schema_metadata(metadata), temporary)
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.remove(temporary)
+    return True
+
+
+# all_orders loads nightly (~01:00 PT). A 3-hour lifetime picks up the new day
+# by early morning without re-pulling on every visit.
+@st.cache_resource(max_entries=1, ttl=3 * 3600, show_spinner="Preparing sales history...")
 def load_sales_snapshot(runtime_version=()):
     # Include runtime source version in the resource cache key. Existing raw
     # Parquet files remain reusable when only chart/aggregation code changes.
-    paths = (sales_tempfile, sessions_tempfile, ads_tempfile, forecast_tempfile)
-    required = {"change_notes", "has_sales_row", "has_inventory_row"}
-    cache_valid = all(os.path.exists(path) for path in paths)
-    if cache_valid:
-        try:
-            # Version every file so old attribution cannot silently reuse
-            # incompatible source data.
-            schemas = [pq.read_schema(path) for path in paths]
-            generation = (schemas[0].metadata or {}).get(b"sales_trends_generation")
-            cache_valid = (
-                generation is not None
-                and required.issubset(schemas[0].names)
-                and all(
-                    (schema.metadata or {}).get(b"sales_trends_version") == b"2"
-                    and (schema.metadata or {}).get(b"sales_trends_generation") == generation
-                    for schema in schemas
-                )
-            )
-        except (OSError, pa.ArrowInvalid):
-            cache_valid = False
-    if not cache_valid:
-        fresh = get_sales_data()
-        if any(frame is None for frame in fresh):
+    valid = _snapshot_files_ok()
+    stale = valid and time.time() - os.path.getmtime(sales_tempfile) > 3 * 3600
+    if not valid or stale:
+        # A failed pull keeps serving the previous files; the page flags their age.
+        if not _write_snapshot() and not valid:
             return None
-        generation = os.urandom(16)
-        for frame, path in zip(fresh, paths):
-            table = pa.Table.from_pandas(frame, preserve_index=False)
-            metadata = {
-                **(table.schema.metadata or {}), b"sales_trends_version": b"2",
-                b"sales_trends_generation": generation,
-            }
-            temporary = f"{path}.{generation.hex()}.tmp"
-            try:
-                pq.write_table(table.replace_schema_metadata(metadata), temporary)
-                os.replace(temporary, path)
-            finally:
-                if os.path.exists(temporary):
-                    os.remove(temporary)
-        del fresh, frame, table
     return SalesTrendsData("temp", events, event_dates_list)
 
 
@@ -310,7 +347,11 @@ snapshot = load_sales_snapshot(runtime_version)
 if snapshot is not None and not snapshot.frames[0].empty:
     min_date, max_date = snapshot.date_bounds
     cached_at = snapshot.cached_at.tz_convert("America/Los_Angeles")
-    st.caption(f"Data refreshed {cached_at:%b %d, %Y %H:%M %Z}. Use Refresh data to reload.")
+    refreshed_text = f"Data refreshed {cached_at:%b %d, %Y %H:%M %Z}."
+    if pd.Timestamp.now(tz="America/Los_Angeles") - cached_at > pd.Timedelta(hours=6):
+        st.warning(f"{refreshed_text} The latest automatic refresh failed. Use Refresh data to retry.")
+    else:
+        st.caption(f"{refreshed_text} Orders load nightly, so data ends yesterday.")
     date_range = (
         date_from_picker.date_input(
             "Start date",
@@ -339,7 +380,16 @@ if snapshot is not None and not snapshot.frames[0].empty:
             date_range[0] - relativedelta(years=1),
             date_range[1] - relativedelta(years=1),
         )
-        if periods == "last week":
+        if periods == "last year":
+            align = st.radio(
+                "Match last year by", ["Same weekday", "Same date"], horizontal=True,
+                key="sales_trends_yoy_align",
+                help="Same weekday compares 52 weeks back (364 days), so Mondays line up with Mondays.",
+            )
+            if align == "Same weekday":
+                min_period = date_range[0] - pd.Timedelta(days=364)
+                max_period = date_range[1] - pd.Timedelta(days=364)
+        elif periods == "last week":
             min_period = date_range[0] - relativedelta(weeks=1)
             max_period = date_range[1] - relativedelta(weeks=1)
         elif periods == "custom":
@@ -457,10 +507,25 @@ if snapshot is not None and not snapshot.frames[0].empty:
         total_dollars_last_year = combined_previous["net_sales"].sum(min_count=1)
         average_price_this_year = safe_ratio(total_dollars_this_year, total_units_this_year)
         average_price_last_year = safe_ratio(total_dollars_last_year, total_units_last_year)
+        # Sessions arrive ~2 days after orders. Drop the same number of trailing
+        # days from the comparison period and use only days that have sessions.
+        has_sessions = combined["sessions"].notna()
+        sessions_lag = (
+            pd.Timestamp(combined["date"].max()) - pd.Timestamp(combined.loc[has_sessions, "date"].max())
+            if has_sessions.any() else pd.Timedelta(0)
+        )
+        previous_dates = pd.to_datetime(combined_previous["date"])
+        previous_has_sessions = combined_previous["sessions"].notna() & (
+            previous_dates <= pd.Timestamp(max_period) - sessions_lag
+        )
         sessions_this_year = combined["sessions"].sum(min_count=1)
-        sessions_last_year = combined_previous["sessions"].sum(min_count=1)
-        conversion_this_year = safe_ratio(total_units_this_year, sessions_this_year)
-        conversion_last_year = safe_ratio(total_units_last_year, sessions_last_year)
+        sessions_last_year = combined_previous.loc[previous_has_sessions, "sessions"].sum(min_count=1)
+        conversion_this_year = safe_ratio(
+            combined.loc[has_sessions, "units"].sum(min_count=1), sessions_this_year
+        )
+        conversion_last_year = safe_ratio(
+            combined_previous.loc[previous_has_sessions, "units"].sum(min_count=1), sessions_last_year
+        )
         total_forecast_this_year = combined["forecast_units"].sum(min_count=1)
         total_dollar_forecast_this_year = combined["forecast_dollar"].sum(min_count=1)
 
@@ -567,50 +632,50 @@ if snapshot is not None and not snapshot.frames[0].empty:
         )
 
         ad_units_metric.metric(
-            label="Total ad units sold",
+            label="SP ad units",
             value=metric_value(total_ad_units_this_year, ',.0f'),
             delta=metric_delta(total_ad_units_this_year, total_ad_units_last_year, yoy_text),
             help=f"{metric_text}: {metric_value(total_ad_units_last_year, ',.0f')}",
         )
         ad_sales_metric.metric(
-            label="Total ad sales",
+            label="SP ad sales",
             value=metric_value(total_ad_dollars_this_year, ',.0f', '$'),
             delta=metric_delta(total_ad_dollars_this_year, total_ad_dollars_last_year, yoy_text),
             help=f"{metric_text}: {metric_value(total_ad_dollars_last_year, ',.0f', '$')}",
         )
         ad_spend_metric.metric(
-            label="Total ad spend",
+            label="SP ad spend",
             value=metric_value(total_spend_this_year, ',.0f', '$'),
             delta=metric_delta(total_spend_this_year, total_spend_last_year, yoy_text),
             help=f"{metric_text}: {metric_value(total_spend_last_year, ',.0f', '$')}",
         )
         ad_impressions_metric.metric(
-            label="Total ad impressions",
+            label="SP impressions",
             value=metric_value(total_impressions_this_year, ',.0f'),
             delta=metric_delta(total_impressions_this_year, total_impressions_last_year, yoy_text),
             help=f"{metric_text}: {metric_value(total_impressions_last_year, ',.0f')}",
         )
         ad_clicks_metric.metric(
-            label="Total ad clicks",
+            label="SP clicks",
             value=metric_value(total_clicks_this_year, ',.0f'),
             delta=metric_delta(total_clicks_this_year, total_clicks_last_year, yoy_text),
             help=f"{metric_text}: {metric_value(total_clicks_last_year, ',.0f')}",
         )
         ad_conversion_metric.metric(
-            label="Avg ad conversion %",
+            label="SP units per click",
             value=metric_value(avg_conversion_this_year, '.1%'),
             delta=metric_delta(avg_conversion_this_year, avg_conversion_last_year, yoy_text),
             help=f"{metric_text}: {metric_value(avg_conversion_last_year, '.1%')}",
         )
         ad_cpc_metric.metric(
-            label="Avg CPC",
+            label="SP CPC",
             value=metric_value(avg_cpc_this_year, '.2f', '$'),
             delta=metric_delta(avg_cpc_this_year, avg_cpc_last_year, yoy_text),
             delta_color="inverse",
             help=f"{metric_text}: {metric_value(avg_cpc_last_year, '.2f', '$')}",
         )
         ad_acos_metric.metric(
-            label="Avg ACoS",
+            label="SP ACoS",
             value=metric_value(avg_acos_this_year, '.1%'),
             delta=metric_delta(avg_acos_this_year, avg_acos_last_year, yoy_text),
             delta_color="inverse",
@@ -672,15 +737,14 @@ else:
 
 
 def clear_data():
-    for path in (sales_tempfile, sessions_tempfile, ads_tempfile, forecast_tempfile):
-        if os.path.exists(path):
-            os.remove(path)
-    load_sales_snapshot.clear()
+    """Pull fresh data first; keep the current snapshot if the pull fails."""
+    if _write_snapshot():
+        load_sales_snapshot.clear()
 
 
 if st.button(
     "Refresh data",
-    help="Clears cached data and pulls fresh data from source. Takes longer to load.",
+    help="Pulls fresh data from BigQuery. Keeps the current data if the pull fails.",
 ):
     clear_data()
     st.rerun()

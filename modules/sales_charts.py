@@ -1,4 +1,5 @@
 from html import escape
+import math
 import re
 
 import streamlit as st
@@ -89,11 +90,20 @@ def render_sales_chart(
     stockout_raw = pd.to_numeric(
         df.get("stockout", pd.Series(float("nan"), index=df.index))
     )
-    maximum = stockout_raw.max()
-    stockout_frac = (
-        stockout_raw if pd.notna(maximum) and maximum > 1 else stockout_raw * 100.0
-    )
-    stockout_y = [round(x, 1) if pd.notna(x) else None for x in stockout_frac.tolist()]
+    # The sales engine always supplies fractions (0-1).
+    stockout_y = [round(x * 100, 1) if pd.notna(x) else None for x in stockout_raw.tolist()]
+    # Typical stockout is a few percent: scale to the data, at least 0-5%.
+    stockout_max = max(5, math.ceil(max([v for v in stockout_y if v is not None], default=0) / 5) * 5)
+
+    # Scale the units axis to actual sales (plus forecast on days with no sales
+    # yet), so forecast or comparison spikes don't squash the bars.
+    units_top = max(
+        [v for v in units + avg_units if v is not None]
+        + [f for f, u in zip(forecast_units, units) if u is None and f is not None],
+        default=0,
+    ) * 1.15
+    units_step = 10 ** max(len(str(int(units_top))) - 2, 0)
+    units_axis_max = math.ceil(units_top / units_step) * units_step if units_top else None
 
     # Ads Chart Data
     # Ads Chart Data
@@ -244,6 +254,7 @@ def render_sales_chart(
                 "name": "Units",
                 "type": "value",
                 "gridIndex": 0,
+                "max": units_axis_max,
                 "splitLine": {"show": False},
             },
             {
@@ -273,7 +284,8 @@ def render_sales_chart(
                 "type": "value",
                 "gridIndex": 1,
                 "min": 0,
-                "max": 100,
+                "max": stockout_max,
+                "splitNumber": 2,
                 "inverse": True,  # Inverted axis for hanging chart
                 "splitLine": {"show": False},
                 "axisLabel": {
@@ -333,6 +345,9 @@ def render_sales_chart(
             },
             {
                 "type": "inside",
+                # Let the mouse wheel scroll the page; drag still pans. The ECharts
+                # bundled with streamlit-echarts 0.4.0 ignores zoomOnMouseWheel.
+                "zoomLock": True,
                 "realtime": True,
                 "start": 0,
                 "end": 100,
