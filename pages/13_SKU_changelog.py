@@ -104,6 +104,7 @@ def pull_dictionary(marketplace: str = "US") -> pd.DataFrame:
     return gc.query_df(query)
 
 
+@st.cache_data(ttl=600, show_spinner=False)
 def pull_changes(
     marketplace: str = "US",
     start: datetime.date = (
@@ -172,6 +173,7 @@ def add_changes(
             bigquery_client=client,
             progress_bar=False,
         )
+    pull_changes.clear()
     st.toast("Changes saved to BigQuery")
     st.balloons()
     time.sleep(2)

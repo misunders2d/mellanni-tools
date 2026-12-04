@@ -98,10 +98,10 @@ def pull_wh_inventory(start_date: str, end_date: str):
 
 
 def load_inventory_isr(date_from, date_to):
-    amazon_inventory = pull_amazon_inventory(
-        start_date=str(date_from), end_date=str(date_to)
-    )
-    wh_inventory = pull_wh_inventory(start_date=str(date_from), end_date=str(date_to))
+    with ThreadPoolExecutor() as executor:
+        amazon_job = executor.submit(pull_amazon_inventory, str(date_from), str(date_to))
+        wh_job = executor.submit(pull_wh_inventory, str(date_from), str(date_to))
+    amazon_inventory, wh_inventory = amazon_job.result(), wh_job.result()
 
     amazon_inventory["date"] = pd.to_datetime(amazon_inventory["date"]).dt.date
     wh_inventory["date"] = pd.to_datetime(wh_inventory["date"]).dt.date

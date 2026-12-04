@@ -52,10 +52,11 @@ def pull_dictionary(
     return st.session_state[key].copy()
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
 def query_dictionary(
     combine: bool = False, market: str = "US", full: bool = False, cols=None
 ) -> pd.DataFrame:
-    """Dictionary straight from BigQuery, no session state (safe inside st.cache_data)."""
+    """Dictionary straight from BigQuery, no session state; shared by all users for an hour."""
     if not full:
         columns = "sku,asin,fnsku,upc,collection,sub_collection,size,color,short_title"
     elif not cols:

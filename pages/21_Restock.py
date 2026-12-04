@@ -218,6 +218,7 @@ with st.sidebar:
     )
 
 if refresh:
+    gc.query_dictionary.clear()
     load_restock_inputs.clear()
     load_sp_inventory_snapshot.clear()
     load_event_inputs.clear()
