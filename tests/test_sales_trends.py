@@ -528,6 +528,9 @@ def page_metrics(result):
         def metric(self, **kwargs):
             recorded[kwargs["label"]] = kwargs
 
+        def caption(self, text):
+            pass
+
     current, previous, _, ads, ads_previous = result
     namespace = {
         "pd": pd, "metric_delta": metric_delta, "metric_value": metric_value,
@@ -594,7 +597,7 @@ def test_page_keeps_valid_ratios_and_growth_percentages():
         ],
     )))
     assert cards["Total units sold"]["value"] == "20"
-    assert cards["Total units sold"]["delta"] == "100.0% vs period"
+    assert cards["Total units sold"]["delta"] == "100.0%"
     assert cards["Average price"]["value"] == "$10.00"
     assert cards["Conversion %"]["value"] == "20.0%"
     assert cards["SP CPC"]["value"] == "$0.50"
@@ -617,8 +620,8 @@ def test_page_conversion_and_sessions_skip_days_without_sessions():
         ),
     ))
     assert cards["Conversion %"]["value"] == "10.0%"
-    assert cards["Conversion %"]["delta"] == "0.0% vs period"
-    assert cards["Total sessions"]["delta"] == "0.0% vs period"
+    assert cards["Conversion %"]["delta"] == "0.0%"
+    assert cards["Total sessions"]["delta"] == "0.0%"
 
 
 def test_ads_query_keeps_halo_revenue_with_advertised_asin():
@@ -816,7 +819,7 @@ def test_brand_display_join_totals_and_own_row_without_product_filter():
     assert cards["ACoS"]["value"] == "10.0%"
     assert "SP ad spend" not in cards
     assert cards["SB spend"]["value"] == "$5"
-    assert cards["SB spend"]["delta"] == "25.0% vs period"
+    assert cards["SB spend"]["delta"] == "25.0%"
     assert cards["SD spend"]["value"] == "$1"
     # No SD last period: no growth figure instead of +inf.
     assert cards["SD spend"]["delta"] is None

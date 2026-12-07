@@ -54,16 +54,18 @@ collection_area, size_area, color_area, sku_area = st.columns([2, 1, 1, 2])
     inv_checkbox,
 ) = st.columns([2, 2, 1, 1, 1, 1])
 metrics_area = st.container()
+comparison_caption = metrics_area.empty()
 (
     units_metric,
     dollar_metric,
+    tacos_metric,
     price_metric,
     sessions_metric,
     conversion_metric,
     avg_units_metric,
     avg_dollar_metric,
     avg_sessions_metric,
-) = metrics_area.columns([1, 1, 1, 1, 1, 1, 1, 1])
+) = metrics_area.columns([1] * 9)
 plot_area = st.container()
 ad_metrics_area1 = st.container()
 ad_metrics_area2 = st.container()
@@ -80,7 +82,7 @@ st.caption(
     ad_conversion_metric,
     ad_cpc_metric,
     ad_acos_metric,
-    ad_tacos_metric,
+    _,
 ) = ad_metrics_area1.columns([1] * 9)
 df_area_container = st.container()
 df_text, df_top_sellers = df_area_container.columns([1, 10])
@@ -608,7 +610,11 @@ if snapshot is not None and not snapshot.frames[0].empty:
             if periods == "custom"
             else f"compared to {periods}"
         )
-        yoy_text = f"vs {periods}" if periods != "custom" else "vs period"
+        yoy_text = None
+        comparison_caption.caption(
+            f"Changes vs {periods if periods != 'custom' else 'selected period'}: "
+            f"{min_period:%b %d, %Y} – {max_period:%b %d, %Y}"
+        )
 
         units_metric.metric(
             label="Total units sold",
@@ -623,6 +629,13 @@ if snapshot is not None and not snapshot.frames[0].empty:
             delta=metric_delta(total_dollars_this_year, total_dollars_last_year, yoy_text),
             chart_data=combined["net_sales"],
             help=f"{metric_text}: {metric_value(total_dollars_last_year, ',.0f', '$')}\nForecast sales: {metric_value(total_dollar_forecast_this_year, ',.0f', '$')}",
+        )
+        tacos_metric.metric(
+            label=ad_label("TACoS", total=False),
+            value=metric_value(tacos_this_year, '.1%'),
+            delta=metric_delta(tacos_this_year, tacos_last_year, yoy_text),
+            delta_color="inverse",
+            help=f"Ad spend / total sales. {metric_text}: {metric_value(tacos_last_year, '.1%')}",
         )
         price_metric.metric(
             label="Average price",
@@ -696,9 +709,12 @@ if snapshot is not None and not snapshot.frames[0].empty:
         )
         ad_impressions_metric.metric(
             label=ad_label("impressions"),
-            value=metric_value(total_impressions_this_year, ',.0f'),
+            value=metric_value(total_impressions_this_year, 'compact'),
             delta=metric_delta(total_impressions_this_year, total_impressions_last_year, yoy_text),
-            help=f"{metric_text}: {metric_value(total_impressions_last_year, ',.0f')}",
+            help=(
+                f"{metric_value(total_impressions_this_year, ',.0f')}. "
+                f"{metric_text}: {metric_value(total_impressions_last_year, ',.0f')}"
+            ),
         )
         ad_clicks_metric.metric(
             label=ad_label("clicks"),
@@ -725,13 +741,6 @@ if snapshot is not None and not snapshot.frames[0].empty:
             delta=metric_delta(avg_acos_this_year, avg_acos_last_year, yoy_text),
             delta_color="inverse",
             help=f"{metric_text}: {metric_value(avg_acos_last_year, '.1%')}",
-        )
-        ad_tacos_metric.metric(
-            label=ad_label("TACoS", total=False),
-            value=metric_value(tacos_this_year, '.1%'),
-            delta=metric_delta(tacos_this_year, tacos_last_year, yoy_text),
-            delta_color="inverse",
-            help=f"Ad spend / total sales. {metric_text}: {metric_value(tacos_last_year, '.1%')}",
         )
         if brand_display_shown:
             brand_display_cards = iter(ad_metrics_area2.columns([1] * 9))

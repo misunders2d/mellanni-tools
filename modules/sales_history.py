@@ -37,12 +37,19 @@ def safe_ratio(numerator, denominator):
 def metric_value(value, spec, prefix=""):
     if pd.isna(value) or not np.isfinite(float(value)):
         return "N/A"
+    if spec == "compact":
+        for divisor, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+            if abs(value) >= divisor:
+                return f"{prefix}{value / divisor:.1f}{suffix}"
+        spec = ",.0f"
     return f"{prefix}{value:{spec}}"
 
 
-def metric_delta(current, previous, label):
+def metric_delta(current, previous, label=None):
     ratio = safe_ratio(current, previous)
-    return None if pd.isna(ratio) else f"{ratio - 1:.1%} {label}"
+    if pd.isna(ratio):
+        return None
+    return f"{ratio - 1:.1%} {label}" if label else f"{ratio - 1:.1%}"
 
 
 class SalesTrendsData:
