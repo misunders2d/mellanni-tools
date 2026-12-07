@@ -73,8 +73,8 @@ st.caption(
     "Sponsored Products: Amazon Ads report, 14-day click attribution, so the latest ~2 weeks of ad sales "
     "are still growing; ad sales include other products bought after the click. "
     "Sponsored Brands/Display: ds_for_bi.ad_internal_amz, account totals, history from Mar 2025. "
-    "SB ad sales match Amazon's 14-day SB report. The SD attribution window is not confirmed: "
-    "in Nov 2026 SD ad sales were ~15% below Amazon's 14-day SD report."
+    "SB and SD use 14-day attribution there too. SB ad sales match Amazon's 14-day SB report; "
+    "SD ad sales ran ~15% below Amazon's 14-day SD report in Nov 2026, cause not confirmed."
 )
 (
     ad_units_metric,
