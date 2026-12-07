@@ -809,8 +809,8 @@ def test_brand_display_join_totals_and_own_row_without_product_filter():
         ("2026-02-01", "SD", 1, 10, 1, 0, 10),
     ])
     cards = page_metrics(run(data))
-    assert cards["Ad spend"]["value"] == "$16"
-    assert cards["Ad sales"]["value"] == "$160"
+    assert cards["Total ad spend"]["value"] == "$16"
+    assert cards["Total ad sales"]["value"] == "$160"
     assert cards["ACoS"]["value"] == "10.0%"
     assert "SP ad spend" not in cards
     assert cards["SB spend"]["value"] == "$5"
@@ -828,7 +828,7 @@ def test_product_filter_drops_brand_display_and_keeps_sp_labels():
     ), [("2026-02-01", "SB", 5, 50, 5, 1, 50)])
     cards = page_metrics(run(data, target_asins=["A"]))
     assert cards["SP ad spend"]["value"] == "$10"
-    assert "Ad spend" not in cards
+    assert "Total ad spend" not in cards
     assert not any(label.startswith(("SB ", "SD ")) for label in cards)
 
 

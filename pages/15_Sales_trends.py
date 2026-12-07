@@ -68,13 +68,8 @@ plot_area = st.container()
 ad_metrics_area1 = st.container()
 ad_metrics_area2 = st.container()
 st.caption(
-    "Ad totals include Sponsored Brands and Sponsored Display only when no product filter is set; "
-    "with a filter they show Sponsored Products only, because SB/SD can't be split by product. "
-    "Sponsored Products: Amazon Ads report, 14-day click attribution, so the latest ~2 weeks of ad sales "
-    "are still growing; ad sales include other products bought after the click. "
-    "Sponsored Brands/Display: ds_for_bi.ad_internal_amz, account totals, history from Mar 2025. "
-    "SB and SD use 14-day attribution there too. SB ad sales match Amazon's 14-day SB report; "
-    "SD ad sales ran ~15% below Amazon's 14-day SD report in Nov 2026, cause not confirmed."
+    "Ad totals = Sponsored Products + Brands + Display. With a product filter: Sponsored Products only. "
+    "14-day attribution: the last ~2 weeks of ad sales are still growing. SB/SD history starts Mar 2025."
 )
 (
     ad_units_metric,
@@ -600,8 +595,10 @@ if snapshot is not None and not snapshot.frames[0].empty:
             and ads_visible[brand_display_columns].notna().any().any()
         )
 
-        def ad_label(name):
-            return name[:1].upper() + name[1:] if brand_display_shown else f"SP {name}"
+        def ad_label(name, total=True):
+            if not brand_display_shown:
+                return f"SP {name}"
+            return f"Total {name}" if total else name[:1].upper() + name[1:]
 
         metric_text = (
             f"{min_period} - {max_period}"
@@ -707,20 +704,20 @@ if snapshot is not None and not snapshot.frames[0].empty:
             help=f"{metric_text}: {metric_value(total_clicks_last_year, ',.0f')}",
         )
         ad_conversion_metric.metric(
-            label=ad_label("units per click"),
+            label=ad_label("units per click", total=False),
             value=metric_value(avg_conversion_this_year, '.1%'),
             delta=metric_delta(avg_conversion_this_year, avg_conversion_last_year, yoy_text),
             help=f"{metric_text}: {metric_value(avg_conversion_last_year, '.1%')}",
         )
         ad_cpc_metric.metric(
-            label=ad_label("CPC"),
+            label=ad_label("CPC", total=False),
             value=metric_value(avg_cpc_this_year, '.2f', '$'),
             delta=metric_delta(avg_cpc_this_year, avg_cpc_last_year, yoy_text),
             delta_color="inverse",
             help=f"{metric_text}: {metric_value(avg_cpc_last_year, '.2f', '$')}",
         )
         ad_acos_metric.metric(
-            label=ad_label("ACoS"),
+            label=ad_label("ACoS", total=False),
             value=metric_value(avg_acos_this_year, '.1%'),
             delta=metric_delta(avg_acos_this_year, avg_acos_last_year, yoy_text),
             delta_color="inverse",
