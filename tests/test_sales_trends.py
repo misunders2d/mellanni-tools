@@ -20,7 +20,7 @@ from modules.sales_trends import SalesTrendsData, metric_delta, metric_value, sa
 PAGE = Path(__file__).resolve().parents[1] / "pages" / "15_Sales_trends.py"
 
 
-def write_cache(path, frame, version=b"3", generation=b"test"):
+def write_cache(path, frame, version=b"4", generation=b"test"):
     table = pa.Table.from_pandas(frame, preserve_index=False)
     if version is not None:
         metadata = {
@@ -97,6 +97,7 @@ def frames(sales, sessions=(), ads=(), forecast=()):
             "total_sales",
         ],
     )
+    ads_df.insert(2, "ad_type", "SP")
     forecast_df = pd.DataFrame(
         forecast, columns=["date", "asin", "forecast_units", "forecast_dollar"]
     )
@@ -458,7 +459,7 @@ def test_page_rebuilds_incompatible_or_corrupt_cache(tmp_path, monkeypatch, cach
         assert refreshes == [True]
         assert not list(cache.glob("*.tmp"))
         for path in paths.values():
-            assert pq.read_schema(path).metadata[b"sales_trends_version"] == b"3"
+            assert pq.read_schema(path).metadata[b"sales_trends_version"] == b"4"
     finally:
         load.clear()
 
@@ -534,6 +535,11 @@ def page_metrics(result):
         "ads_visible": ads, "ads_previous": ads_previous, "periods": "custom",
         "min_period": date(2026, 1, 1), "max_period": date(2026, 1, 2),
     }
+    class Area:
+        def columns(self, spec):
+            return [Card() for _ in spec]
+
+    namespace["ad_metrics_area2"] = Area()
     for node in calculations:
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
             namespace[node.value.func.value.id] = Card()
@@ -725,7 +731,10 @@ def test_full_page_starts_after_update_with_old_module_in_memory(
 
         def query(self, sql):
             queries.append(sql)
-            frame = data[(len(queries) - 1) % 4].copy()
+            if "ad_internal_amz" in sql:
+                frame = data[2].iloc[0:0].assign(ad_type="SB")
+            else:
+                frame = data[(len(queries) - 1) % 5].copy()
             return types.SimpleNamespace(to_dataframe=lambda: frame)
 
     warehouse = module("google.cloud.bigquery", Client=Warehouse)
@@ -766,7 +775,7 @@ def test_full_page_starts_after_update_with_old_module_in_memory(
         refresh = next(button for button in app.button if button.label == "Refresh data")
         refresh.click().run()
         assert not app.exception, [error.message for error in app.exception]
-        assert len(queries) == 4
+        assert len(queries) == 5
         assert app.metric[0].value == "30"
         assert reloads == ["modules.sales_history", "modules.sales_charts"]
     finally:
@@ -779,3 +788,73 @@ def test_daily_notes_preserve_individual_note_boundaries():
         {"date": "2026-02-01", "asin": "B", "change_notes": "Price change: cut, keep size"},
     ]))
     assert visible["change_notes"].iloc[0] == "LD: sale | Price change: cut, keep size"
+
+
+def with_brand_display(data, rows):
+    """Append account-level SB/SD rows (no ASIN) to the ads frame."""
+    sales, sessions, ads, forecast = data
+    extra = pd.DataFrame(rows, columns=["date", "ad_type", "ad_spend", "impressions",
+                                        "clicks", "total_units", "total_sales"])
+    extra.insert(1, "asin", None)
+    return sales, sessions, pd.concat([ads, extra], ignore_index=True), forecast
+
+
+def test_brand_display_join_totals_and_own_row_without_product_filter():
+    data = with_brand_display(frames(
+        [{"date": "2026-01-01"}, {"date": "2026-02-01"}],
+        ads=[("2026-01-01", "A", 10, 100, 10, 1, 100), ("2026-02-01", "A", 10, 100, 10, 1, 100)],
+    ), [
+        ("2026-01-01", "SB", 4, 40, 4, 1, 40),
+        ("2026-02-01", "SB", 5, 50, 5, 1, 50),
+        ("2026-02-01", "SD", 1, 10, 1, 0, 10),
+    ])
+    cards = page_metrics(run(data))
+    assert cards["Ad spend"]["value"] == "$16"
+    assert cards["Ad sales"]["value"] == "$160"
+    assert cards["ACoS"]["value"] == "10.0%"
+    assert "SP ad spend" not in cards
+    assert cards["SB spend"]["value"] == "$5"
+    assert cards["SB spend"]["delta"] == "25.0% vs period"
+    assert cards["SD spend"]["value"] == "$1"
+    # No SD last period: no growth figure instead of +inf.
+    assert cards["SD spend"]["delta"] is None
+    assert cards["SB ACoS"]["value"] == "10.0%"
+
+
+def test_product_filter_drops_brand_display_and_keeps_sp_labels():
+    data = with_brand_display(frames(
+        [{"date": "2026-02-01"}],
+        ads=[("2026-02-01", "A", 10, 100, 10, 1, 100)],
+    ), [("2026-02-01", "SB", 5, 50, 5, 1, 50)])
+    cards = page_metrics(run(data, target_asins=["A"]))
+    assert cards["SP ad spend"]["value"] == "$10"
+    assert "Ad spend" not in cards
+    assert not any(label.startswith(("SB ", "SD ")) for label in cards)
+
+
+def test_brand_display_query_dedupes_reloads_and_splits_types():
+    tree = ast.parse(PAGE.read_text())
+    loader = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                  and node.name == "get_sales_data")
+    query_node = next(node for node in loader.body if isinstance(node, ast.Assign)
+                      and node.targets[0].id == "brand_display_query")
+    query = eval(compile(ast.Expression(query_node.value), str(PAGE), "eval"), {"interval": "3 YEAR"})
+    query = query.replace("mellanni-project-da.ds_for_bi.ad_internal_amz", "internal")
+    query = query.replace('DATE_SUB(CURRENT_DATE("America/Los_Angeles"), INTERVAL 3 YEAR)', "'2023-02-01'")
+    with sqlite3.connect(":memory:") as connection:
+        connection.row_factory = sqlite3.Row
+        connection.executescript("""
+            CREATE TABLE internal(snapshot_date TEXT, report TEXT, campaign_name TEXT,
+                ad_group_name TEXT, sku TEXT, channel TEXT, spend REAL, impressions INTEGER,
+                clicks INTEGER, total_units INTEGER, total_sales REAL);
+            INSERT INTO internal VALUES ('2026-02-01', 'Sponsored_Brands_Campaign_report', 'b', NULL, NULL, 'Amazon US', 5, 50, 5, 1, 50);
+            INSERT INTO internal VALUES ('2026-02-01', 'Sponsored_Brands_Campaign_report', 'b', NULL, NULL, 'Amazon US', 5, 50, 5, 1, 50);
+            INSERT INTO internal VALUES ('2026-02-01', 'Sponsored_Display_Advertised_product_report', 'd', 'g', 'S1', 'Amazon US', 2, 20, 2, 1, 20);
+            INSERT INTO internal VALUES ('2026-02-01', 'Sponsored_Products_Advertised_product_report', 'p', 'g', 'S1', 'Amazon US', 9, 90, 9, 9, 90);
+            INSERT INTO internal VALUES ('2026-02-01', 'Sponsored_Brands_Campaign_report', 'b', NULL, NULL, 'Amazon CA', 7, 70, 7, 7, 70);
+        """)
+        rows = {row["ad_type"]: dict(row) for row in connection.execute(query)}
+    assert set(rows) == {"SB", "SD"}
+    assert rows["SB"]["ad_spend"] == 5
+    assert rows["SD"]["total_sales"] == 20
+    assert rows["SB"]["asin"] is None

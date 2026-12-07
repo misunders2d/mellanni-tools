@@ -17,10 +17,13 @@ COLUMNS = {
     ],
     "sessions": ["date", "asin", "sessions"],
     "ads": [
-        "date", "asin", "ad_spend", "impressions", "clicks", "total_units", "total_sales",
+        "date", "asin", "ad_type", "ad_spend", "impressions", "clicks", "total_units",
+        "total_sales",
     ],
     "forecast": ["date", "asin", "forecast_units", "forecast_dollar"],
 }
+# Account-level ad types reported next to the product-level Sponsored Products.
+AD_TYPE_BREAKDOWN = ("SB", "SD")
 
 
 def safe_ratio(numerator, denominator):
@@ -67,7 +70,9 @@ class SalesTrendsData:
         for index, frame in enumerate(frames):
             frame["date"] = pd.to_datetime(frame["date"]).dt.normalize()
             frames[index] = frame.sort_values("date", kind="stable", ignore_index=True)
-        sales, sessions, _, forecast = frames
+        sales, sessions, ads, forecast = frames
+        if "ad_type" not in ads:
+            ads["ad_type"] = "SP"
         if "has_sales_row" not in sales:
             sales["has_sales_row"] = True
         observed = sales["has_sales_row"].fillna(False)
@@ -337,15 +342,13 @@ def _filtered_sales(
         total_sales if total_sales != 0 else float("nan")
     )
 
-    date_ads = ads_df.groupby("date")[
-        [
-            "ad_spend",
-            "impressions",
-            "clicks",
-            "total_units",
-            "total_sales",
-        ]
-    ].sum(min_count=1)
+    # Totals cover every ad type in ads_df. Sponsored Brands/Display rows have
+    # no ASIN, so a product filter leaves Sponsored Products only.
+    ad_columns = ["ad_spend", "impressions", "clicks", "total_units", "total_sales"]
+    date_ads = ads_df.groupby("date")[ad_columns].sum(min_count=1)
+    for ad_type in AD_TYPE_BREAKDOWN:
+        typed = ads_df.loc[ads_df["ad_type"] == ad_type].groupby("date")[ad_columns]
+        date_ads = date_ads.join(typed.sum(min_count=1).add_prefix(f"{ad_type} "))
     ads_previous = date_ads.loc[
         pd.Timestamp(prev_start) : pd.Timestamp(prev_end)
     ].copy()

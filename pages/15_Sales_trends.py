@@ -67,10 +67,14 @@ metrics_area = st.container()
 plot_area = st.container()
 ad_metrics_area1 = st.container()
 ad_metrics_area2 = st.container()
-ad_metrics_area2.caption(
-    "Sponsored Products only: Sponsored Brands/Display can't be split by product (see Sales hourly). "
-    "14-day click attribution, so the latest ~2 weeks of ad sales are still growing. "
-    "Ad sales include other products bought after the click."
+st.caption(
+    "Ad totals include Sponsored Brands and Sponsored Display only when no product filter is set; "
+    "with a filter they show Sponsored Products only, because SB/SD can't be split by product. "
+    "Sponsored Products: Amazon Ads report, 14-day click attribution, so the latest ~2 weeks of ad sales "
+    "are still growing; ad sales include other products bought after the click. "
+    "Sponsored Brands/Display: ds_for_bi.ad_internal_amz, account totals, history from Mar 2025. "
+    "SB ad sales match Amazon's 14-day SB report. The SD attribution window is not confirmed: "
+    "in Nov 2026 SD ad sales were ~15% below Amazon's 14-day SD report."
 )
 (
     ad_units_metric,
@@ -225,6 +229,7 @@ def get_sales_data(
             SELECT
                 date,
                 asin,
+                'SP' AS ad_type,
                 SUM(spend) AS ad_spend,
                 SUM(impressions) AS impressions,
                 SUM(clicks) AS clicks,
@@ -250,6 +255,30 @@ def get_sales_data(
             ORDER BY date ASC, asin
     """
 
+    # Account-level Sponsored Brands/Display: no ASIN. DISTINCT drops a day loaded twice.
+    brand_display_query = f"""
+            SELECT
+                DATE(snapshot_date) AS date,
+                CAST(NULL AS STRING) AS asin,
+                CASE WHEN report LIKE 'Sponsored_Brands%' THEN 'SB' ELSE 'SD' END AS ad_type,
+                SUM(spend) AS ad_spend,
+                SUM(impressions) AS impressions,
+                SUM(clicks) AS clicks,
+                SUM(total_units) AS total_units,
+                SUM(total_sales) AS total_sales
+            FROM (
+                SELECT DISTINCT
+                    snapshot_date, report, campaign_name, ad_group_name, sku,
+                    spend, impressions, clicks, total_units, total_sales
+                FROM mellanni-project-da.ds_for_bi.ad_internal_amz
+                WHERE channel = 'Amazon US'
+                    AND (report LIKE 'Sponsored_Brands%' OR report LIKE 'Sponsored_Display%')
+                    AND DATE(snapshot_date) >= DATE_SUB(CURRENT_DATE("America/Los_Angeles"), INTERVAL {interval})
+            )
+            GROUP BY date, ad_type
+            ORDER BY date ASC, ad_type
+    """
+
     forecast_query = "SELECT date, asin, units as forecast_units, dollar as forecast_dollar FROM mellanni-project-da.daily_reports.forecast ORDER BY date, asin"
     try:
         with gc.gcloud_connect() as client:
@@ -262,11 +291,17 @@ def get_sales_data(
             sessions_df = session_job.to_dataframe()
             ads_df = ads_job.to_dataframe()
             forecast_df = forecast_job.to_dataframe()
-
-        return sales_df, sessions_df, ads_df, forecast_df
     except Exception as e:
         st.error(f"Error while pulling BQ data: {e}")
         return (None, None, None, None)
+    # SB/SD come from another dataset: if it fails, keep the page on Sponsored Products.
+    try:
+        with gc.gcloud_connect() as client:
+            brand_display_df = client.query(brand_display_query).to_dataframe()
+        ads_df = pd.concat([ads_df, brand_display_df], ignore_index=True)
+    except Exception as e:
+        st.warning(f"Sponsored Brands/Display data unavailable, showing Sponsored Products only: {e}")
+    return sales_df, sessions_df, ads_df, forecast_df
 
 
 def _top_n_sellers(asin_sales: pd.DataFrame, num_top_sellers: int) -> pd.DataFrame:
@@ -294,7 +329,7 @@ def _snapshot_files_ok():
         generation is not None
         and required.issubset(schemas[0].names)
         and all(
-            (schema.metadata or {}).get(b"sales_trends_version") == b"3"
+            (schema.metadata or {}).get(b"sales_trends_version") == b"4"
             and (schema.metadata or {}).get(b"sales_trends_generation") == generation
             for schema in schemas
         )
@@ -314,7 +349,7 @@ def _write_snapshot():
     for frame, path in zip(fresh, paths):
         table = pa.Table.from_pandas(frame, preserve_index=False)
         metadata = {
-            **(table.schema.metadata or {}), b"sales_trends_version": b"3",
+            **(table.schema.metadata or {}), b"sales_trends_version": b"4",
             b"sales_trends_generation": generation,
         }
         temporary = f"{path}.{generation.hex()}.tmp"
@@ -558,6 +593,16 @@ if snapshot is not None and not snapshot.frames[0].empty:
         avg_acos_this_year = safe_ratio(total_spend_this_year, total_ad_dollars_this_year)
         avg_acos_last_year = safe_ratio(total_spend_last_year, total_ad_dollars_last_year)
 
+        # Sponsored Brands/Display have no ASIN: a product filter leaves no SB/SD rows.
+        brand_display_columns = [f"{ad_type} ad_spend" for ad_type in ("SB", "SD")]
+        brand_display_shown = bool(
+            set(brand_display_columns).issubset(ads_visible.columns)
+            and ads_visible[brand_display_columns].notna().any().any()
+        )
+
+        def ad_label(name):
+            return name[:1].upper() + name[1:] if brand_display_shown else f"SP {name}"
+
         metric_text = (
             f"{min_period} - {max_period}"
             if periods == "custom"
@@ -632,55 +677,77 @@ if snapshot is not None and not snapshot.frames[0].empty:
         )
 
         ad_units_metric.metric(
-            label="SP ad units",
+            label=ad_label("ad units"),
             value=metric_value(total_ad_units_this_year, ',.0f'),
             delta=metric_delta(total_ad_units_this_year, total_ad_units_last_year, yoy_text),
             help=f"{metric_text}: {metric_value(total_ad_units_last_year, ',.0f')}",
         )
         ad_sales_metric.metric(
-            label="SP ad sales",
+            label=ad_label("ad sales"),
             value=metric_value(total_ad_dollars_this_year, ',.0f', '$'),
             delta=metric_delta(total_ad_dollars_this_year, total_ad_dollars_last_year, yoy_text),
             help=f"{metric_text}: {metric_value(total_ad_dollars_last_year, ',.0f', '$')}",
         )
         ad_spend_metric.metric(
-            label="SP ad spend",
+            label=ad_label("ad spend"),
             value=metric_value(total_spend_this_year, ',.0f', '$'),
             delta=metric_delta(total_spend_this_year, total_spend_last_year, yoy_text),
             help=f"{metric_text}: {metric_value(total_spend_last_year, ',.0f', '$')}",
         )
         ad_impressions_metric.metric(
-            label="SP impressions",
+            label=ad_label("impressions"),
             value=metric_value(total_impressions_this_year, ',.0f'),
             delta=metric_delta(total_impressions_this_year, total_impressions_last_year, yoy_text),
             help=f"{metric_text}: {metric_value(total_impressions_last_year, ',.0f')}",
         )
         ad_clicks_metric.metric(
-            label="SP clicks",
+            label=ad_label("clicks"),
             value=metric_value(total_clicks_this_year, ',.0f'),
             delta=metric_delta(total_clicks_this_year, total_clicks_last_year, yoy_text),
             help=f"{metric_text}: {metric_value(total_clicks_last_year, ',.0f')}",
         )
         ad_conversion_metric.metric(
-            label="SP units per click",
+            label=ad_label("units per click"),
             value=metric_value(avg_conversion_this_year, '.1%'),
             delta=metric_delta(avg_conversion_this_year, avg_conversion_last_year, yoy_text),
             help=f"{metric_text}: {metric_value(avg_conversion_last_year, '.1%')}",
         )
         ad_cpc_metric.metric(
-            label="SP CPC",
+            label=ad_label("CPC"),
             value=metric_value(avg_cpc_this_year, '.2f', '$'),
             delta=metric_delta(avg_cpc_this_year, avg_cpc_last_year, yoy_text),
             delta_color="inverse",
             help=f"{metric_text}: {metric_value(avg_cpc_last_year, '.2f', '$')}",
         )
         ad_acos_metric.metric(
-            label="SP ACoS",
+            label=ad_label("ACoS"),
             value=metric_value(avg_acos_this_year, '.1%'),
             delta=metric_delta(avg_acos_this_year, avg_acos_last_year, yoy_text),
             delta_color="inverse",
             help=f"{metric_text}: {metric_value(avg_acos_last_year, '.1%')}",
         )
+        if brand_display_shown:
+            brand_display_cards = iter(ad_metrics_area2.columns([1, 1, 1, 1, 1, 1, 1, 1]))
+            for ad_type in ("SB", "SD"):
+                now = ads_visible[[f"{ad_type} ad_spend", f"{ad_type} total_sales", f"{ad_type} clicks"]].sum(min_count=1)
+                before = ads_previous[[f"{ad_type} ad_spend", f"{ad_type} total_sales", f"{ad_type} clicks"]].sum(min_count=1)
+                spend_now, sales_now, clicks_now = now.tolist()
+                spend_before, sales_before, clicks_before = before.tolist()
+                acos_now = safe_ratio(spend_now, sales_now)
+                acos_before = safe_ratio(spend_before, sales_before)
+                for label, current, prior, spec, prefix, color in (
+                    (f"{ad_type} spend", spend_now, spend_before, ',.0f', '$', "normal"),
+                    (f"{ad_type} sales", sales_now, sales_before, ',.0f', '$', "normal"),
+                    (f"{ad_type} ACoS", acos_now, acos_before, '.1%', '', "inverse"),
+                    (f"{ad_type} clicks", clicks_now, clicks_before, ',.0f', '', "normal"),
+                ):
+                    next(brand_display_cards).metric(
+                        label=label,
+                        value=metric_value(current, spec, prefix),
+                        delta=metric_delta(current, prior, yoy_text),
+                        delta_color=color,
+                        help=f"{metric_text}: {metric_value(prior, spec, prefix)}",
+                    )
 
         num_top_sellers = df_top_sellers.number_input(
             "Select top n sellers", min_value=2, max_value=10000, value=10, width=150
