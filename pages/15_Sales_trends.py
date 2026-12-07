@@ -80,7 +80,8 @@ st.caption(
     ad_conversion_metric,
     ad_cpc_metric,
     ad_acos_metric,
-) = ad_metrics_area1.columns([1, 1, 1, 1, 1, 1, 1, 1])
+    ad_tacos_metric,
+) = ad_metrics_area1.columns([1] * 9)
 df_area_container = st.container()
 df_text, df_top_sellers = df_area_container.columns([1, 10])
 
@@ -587,6 +588,8 @@ if snapshot is not None and not snapshot.frames[0].empty:
         avg_cpc_last_year = safe_ratio(total_spend_last_year, total_clicks_last_year)
         avg_acos_this_year = safe_ratio(total_spend_this_year, total_ad_dollars_this_year)
         avg_acos_last_year = safe_ratio(total_spend_last_year, total_ad_dollars_last_year)
+        tacos_this_year = safe_ratio(total_spend_this_year, total_dollars_this_year)
+        tacos_last_year = safe_ratio(total_spend_last_year, total_dollars_last_year)
 
         # Sponsored Brands/Display have no ASIN: a product filter leaves no SB/SD rows.
         brand_display_columns = [f"{ad_type} ad_spend" for ad_type in ("SB", "SD")]
@@ -723,8 +726,15 @@ if snapshot is not None and not snapshot.frames[0].empty:
             delta_color="inverse",
             help=f"{metric_text}: {metric_value(avg_acos_last_year, '.1%')}",
         )
+        ad_tacos_metric.metric(
+            label=ad_label("TACoS", total=False),
+            value=metric_value(tacos_this_year, '.1%'),
+            delta=metric_delta(tacos_this_year, tacos_last_year, yoy_text),
+            delta_color="inverse",
+            help=f"Ad spend / total sales. {metric_text}: {metric_value(tacos_last_year, '.1%')}",
+        )
         if brand_display_shown:
-            brand_display_cards = iter(ad_metrics_area2.columns([1, 1, 1, 1, 1, 1, 1, 1]))
+            brand_display_cards = iter(ad_metrics_area2.columns([1] * 9))
             for ad_type in ("SB", "SD"):
                 now = ads_visible[[f"{ad_type} ad_spend", f"{ad_type} total_sales", f"{ad_type} clicks"]].sum(min_count=1)
                 before = ads_previous[[f"{ad_type} ad_spend", f"{ad_type} total_sales", f"{ad_type} clicks"]].sum(min_count=1)

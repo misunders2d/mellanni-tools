@@ -556,7 +556,7 @@ def test_page_handles_missing_and_zero_comparison_baselines(previous_units):
     data[0]["units"] = data[0]["units"].astype("Int64")
     result = run(data)
     cards = page_metrics(result)
-    assert len(cards) == 16
+    assert len(cards) == 17
     assert cards["Total units sold"]["value"] == "0"
     assert cards["Average price"]["value"] == "N/A"
     assert cards["Conversion %"]["value"] == "N/A"
@@ -599,6 +599,8 @@ def test_page_keeps_valid_ratios_and_growth_percentages():
     assert cards["Conversion %"]["value"] == "20.0%"
     assert cards["SP CPC"]["value"] == "$0.50"
     assert cards["SP ACoS"]["value"] == "10.0%"
+    # TACoS = ad spend / total sales: $2 / $200.
+    assert cards["SP TACoS"]["value"] == "1.0%"
 
 
 def test_page_conversion_and_sessions_skip_days_without_sessions():
@@ -755,7 +757,7 @@ def test_full_page_starts_after_update_with_old_module_in_memory(
         app.secrets["gcp_service_account"] = {}
         app.run()
         assert not app.exception, [error.message for error in app.exception]
-        assert len(app.metric) == 16
+        assert len(app.metric) == 17
         assert app.metric[0].value == "30"
         assert not queries
         app.date_input[0].set_value(date(2026, 2, 1)).run()
