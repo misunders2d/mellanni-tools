@@ -49,7 +49,7 @@ def test_change_note_markpoint_uses_date_category(monkeypatch):
 
     monkeypatch.setattr(sales_charts, "st_echarts", fake_st_echarts)
 
-    sales_charts.render_sales_chart(_sales_df(), _ads_df(), show_change_notes=True)
+    sales_charts.render_sales_chart.__wrapped__(_sales_df(), _ads_df(), show_change_notes=True)
 
     units_series = captured["options"]["series"][0]
     mark_points = units_series["markPoint"]["data"]
@@ -68,7 +68,7 @@ def test_unknown_stockout_and_undefined_acos_remain_gaps(monkeypatch, stockout):
     ads = _ads_df()
     ads["total_sales"] = [0., 20.]
     before_sales, before_ads = sales.copy(deep=True), ads.copy(deep=True)
-    sales_charts.render_sales_chart(sales, ads)
+    sales_charts.render_sales_chart.__wrapped__(sales, ads)
     series = {item["name"]: item["data"] for item in captured["series"]}
     assert series["Stockout"][0] is None
     assert series["Stockout"][1] == (20.0 if stockout[1] is not None else None)
@@ -82,7 +82,7 @@ def test_fractional_averages_and_stockout_scale(monkeypatch):
     monkeypatch.setattr(sales_charts, "st_echarts", lambda options, **_: captured.update(options))
     sales = _sales_df()
     sales["30-day avg"] = [0.4, 1.4]
-    sales_charts.render_sales_chart(sales, _ads_df())
+    sales_charts.render_sales_chart.__wrapped__(sales, _ads_df())
     average = next(series for series in captured["series"] if series["name"] == "30-day avg")
     assert average["data"] == [0.4, 1.4]
     assert captured["yAxis"][3]["min"] == 0
@@ -95,7 +95,7 @@ def test_stockout_axis_fits_data_and_units_axis_ignores_forecast_spikes(monkeypa
     sales = _sales_df()
     sales["stockout"] = [0.03, 0.12]
     sales["forecast_units"] = [500, 900]
-    sales_charts.render_sales_chart(sales, _ads_df())
+    sales_charts.render_sales_chart.__wrapped__(sales, _ads_df())
     stockout = next(series for series in captured["series"] if series["name"] == "Stockout")
     assert stockout["data"] == [3.0, 12.0]
     assert captured["yAxis"][3]["max"] == 15
@@ -113,10 +113,10 @@ def test_deal_toggle_preserves_other_notes(monkeypatch, notes):
     monkeypatch.setattr(sales_charts, "st_echarts", lambda options, **_: captured.update(options))
     sales = _sales_df()
     sales["change_notes"] = [notes, ""]
-    sales_charts.render_sales_chart(sales, _ads_df(), show_lds=False)
+    sales_charts.render_sales_chart.__wrapped__(sales, _ads_df(), show_lds=False)
     pins = captured["series"][0]["markPoint"]["data"]
     assert pins[0]["tooltip"]["formatter"] == "2026-06-01<br/>Price change: cut, keep size"
-    sales_charts.render_sales_chart(sales, _ads_df(), show_lds=True)
+    sales_charts.render_sales_chart.__wrapped__(sales, _ads_df(), show_lds=True)
     assert "sale" in captured["series"][0]["markPoint"]["data"][0]["tooltip"]["formatter"]
 
 
@@ -125,7 +125,7 @@ def test_comparison_alignment_preserves_calendar_gaps_and_dates(monkeypatch):
     monkeypatch.setattr(sales_charts, "st_echarts", lambda options, **_: captured.update(options))
     previous = pd.DataFrame({"date": ["2025-06-02", "2025-06-03"], "units": [7, 9]})
     before = previous.copy(deep=True)
-    sales_charts.render_sales_chart(
+    sales_charts.render_sales_chart.__wrapped__(
         _sales_df(), _ads_df(), comparison_df=previous, comparison_start="2025-06-01",
     )
     comparison = next(series for series in captured["series"] if series["name"] == "Comparison units")
@@ -141,7 +141,7 @@ def test_comparison_alignment_preserves_calendar_gaps_and_dates(monkeypatch):
 def test_ad_metrics_are_optional_and_axes_have_distinct_offsets(monkeypatch):
     captured = {}
     monkeypatch.setattr(sales_charts, "st_echarts", lambda options, **_: captured.update(options))
-    sales_charts.render_sales_chart(_sales_df(), _ads_df())
+    sales_charts.render_sales_chart.__wrapped__(_sales_df(), _ads_df())
     selected = captured["legend"][1]["selected"]
     assert selected["Ad Spend"] and selected["ACoS"]
     for name in ("Ad Units", "Impressions", "Clicks"):
@@ -150,7 +150,7 @@ def test_ad_metrics_are_optional_and_axes_have_distinct_offsets(monkeypatch):
     sales_charts.st.session_state["sales_trends_chart_legend"] = {
         "Ad Units": True, "Impressions": True, "Clicks": True,
     }
-    sales_charts.render_sales_chart(_sales_df(), _ads_df())
+    sales_charts.render_sales_chart.__wrapped__(_sales_df(), _ads_df())
     offsets = [axis["offset"] for axis in captured["yAxis"][6:] if axis["show"]]
     assert len(offsets) == len(set(offsets)) == 3
     assert all(axis["position"] == "left" for axis in captured["yAxis"][6:])
@@ -159,8 +159,8 @@ def test_ad_metrics_are_optional_and_axes_have_distinct_offsets(monkeypatch):
 def test_legend_event_persists_selection_without_a_rerun_loop(monkeypatch):
     monkeypatch.setattr(sales_charts, "st_echarts", lambda **_: {"Clicks": True})
     reruns = []
-    monkeypatch.setattr(sales_charts.st, "rerun", lambda: reruns.append(True))
-    sales_charts.render_sales_chart(_sales_df(), _ads_df())
+    monkeypatch.setattr(sales_charts.st, "rerun", lambda **_: reruns.append(True))
+    sales_charts.render_sales_chart.__wrapped__(_sales_df(), _ads_df())
     assert sales_charts.st.session_state["sales_trends_chart_legend"]["Clicks"] is True
-    sales_charts.render_sales_chart(_sales_df(), _ads_df())
+    sales_charts.render_sales_chart.__wrapped__(_sales_df(), _ads_df())
     assert reruns == [True]

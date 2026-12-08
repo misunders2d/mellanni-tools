@@ -7,6 +7,8 @@ from streamlit_echarts import JsCode, st_echarts
 import pandas as pd
 
 
+# Fragment: a legend click reruns only the chart, not the whole page.
+@st.fragment
 def render_sales_chart(
     df: pd.DataFrame,
     ads_df: pd.DataFrame,
@@ -497,5 +499,5 @@ def render_sales_chart(
                                    if name in selected and isinstance(value, bool)}}
         if selection != selected:
             st.session_state["sales_trends_chart_legend"] = selection
-            st.rerun()
+            st.rerun(scope="fragment")
     st.caption("Stockout is an estimate weighted by recent demand; missing inventory remains a gap.")
